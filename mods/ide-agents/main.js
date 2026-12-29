@@ -122,13 +122,44 @@ export default class SpacesAgents extends View {
   }
 
   quoteSelection(cx) {
+    const toBase64 = (str) => {
+      const bytes = [];
+      for (let i = 0; i < str.length; i += 1) {
+        let cp = str.charCodeAt(i);
+        if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+          const next = str.charCodeAt(i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+            i += 1;
+          }
+        }
+        if (cp < 0x80) bytes.push(cp);
+        else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+        else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+        else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      }
+      const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      let out = "";
+      for (let i = 0; i < bytes.length; i += 3) {
+        const a = bytes[i];
+        const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+        const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+        const n = (a << 16) | (b << 8) | c;
+        out += chars[(n >> 18) & 63];
+        out += chars[(n >> 12) & 63];
+        out += i + 1 < bytes.length ? chars[(n >> 6) & 63] : "=";
+        out += i + 2 < bytes.length ? chars[n & 63] : "=";
+      }
+      return out;
+    };
     cx.spawn(async () => {
       try {
-        run("terminal.copy");
-        await exec("sh", ["-c", "sleep 0.08"]).catch(() => null);
         const plat = window()?.platform;
+        run("terminal.copy");
+        if (plat === "windows") await exec("powershell", ["-NoProfile", "-Command", "Start-Sleep -Milliseconds 120"]).catch(() => null);
+        else await exec("sh", ["-c", "sleep 0.08"]).catch(() => null);
         const r = plat === "windows"
-          ? await exec("powershell", ["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+          ? await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Clipboard -Raw"])
           : plat === "linux"
             ? await exec("sh", ["-c", "xclip -o -selection clipboard 2>/dev/null || wl-paste"])
             : await exec("pbpaste", []);
@@ -173,11 +204,12 @@ export default class SpacesAgents extends View {
         }
         const quoted = lines.map((line) => (line ? `> ${line}` : ">")).join("\n") + "\n\n";
         const w = plat === "windows"
-          ? await exec("powershell", ["-NoProfile", "-Command", "Set-Clipboard -Value $args[0]", quoted])
+          ? await exec("powershell", ["-NoProfile", "-Command", `Set-Clipboard -Value ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${toBase64(quoted)}')))`])
           : plat === "linux"
             ? await exec("sh", ["-c", 'printf %s "$1" | (xclip -selection clipboard 2>/dev/null || wl-copy)', "copy", quoted])
             : await exec("sh", ["-c", 'printf %s "$1" | pbcopy', "copy", quoted]);
         if (w.code === 0) run("terminal.paste");
+        else notify({ title: "Quote Selection failed", body: String(w.stderr || w.stdout || `exit ${w.code}`).trim(), level: "error" });
       } catch (e) {
         notify({ title: "Quote Selection failed", body: String(e?.message ?? e), level: "error" });
       }

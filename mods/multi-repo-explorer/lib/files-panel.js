@@ -184,14 +184,131 @@ function openExternal(url) {
   exec(command, args).catch(() => {});
 }
 
+const isWindows = () => window()?.platform === "windows";
+const psQuote = (value) => "'" + String(value ?? "").replace(/['‘’‚‛]/g, "$&$&") + "'";
+const utf8Bytes = (str) => {
+  const out = [];
+  for (let i = 0; i < str.length; i += 1) {
+    let cp = str.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+        i += 1;
+      }
+    }
+    if (cp < 0x80) out.push(cp);
+    else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+  }
+  return out;
+};
+const toBase64 = (str) => {
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const bytes = utf8Bytes(String(str ?? ""));
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const n = (a << 16) | (b << 8) | c;
+    out += chars[(n >> 18) & 63];
+    out += chars[(n >> 12) & 63];
+    out += i + 1 < bytes.length ? chars[(n >> 6) & 63] : "=";
+    out += i + 2 < bytes.length ? chars[n & 63] : "=";
+  }
+  return out;
+};
+const psExpr = (str) => `[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${toBase64(str)}'))`;
+const psRun = (script, on) =>
+  exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " + script], { on });
+const isInvalidName = (name) => !name || name.includes("/") || name.includes("\\") || name === "." || name === "..";
+const lastSepIndex = (p) => Math.max(String(p ?? "").lastIndexOf("/"), String(p ?? "").lastIndexOf("\\"));
+const parentOf = (p) => {
+  const idx = lastSepIndex(p);
+  return idx > 0 ? p.slice(0, idx) : "";
+};
+const joinFs = (base, rel) => {
+  const b = String(base ?? "").replace(/[\\/]+$/, "");
+  const r = String(rel ?? "").replace(/^[\\/]+/, "");
+  if (!b) return r;
+  if (!r) return b;
+  return `${b}/${r}`;
+};
+const isNotFoundError = (err) => /Cannot find path|ItemNotFoundException|No such file or directory|PathNotFound/i.test(String(err ?? ""));
+
+async function writeClipboard(text) {
+  const plat = window()?.platform;
+  if (plat === "windows") return psRun(`Set-Clipboard -Value (${psExpr(text)})`);
+  if (plat === "linux") return exec("sh", ["-c", 'printf %s "$1" | (xclip -selection clipboard 2>/dev/null || wl-copy)', "copy", text]);
+  return exec("sh", ["-c", 'printf %s "$1" | pbcopy', "copy", text]);
+}
+
+async function execFs(winScript, posixCmd, posixArgs, on) {
+  if (!on && isWindows()) return psRun(winScript, on);
+  try {
+    return await exec(posixCmd, posixArgs, { on });
+  } catch (e) {
+    if (on && String(e).includes("program not found")) return psRun(winScript, on);
+    throw e;
+  }
+}
+
+const fsMkdir = (fullPath, on) =>
+  execFs(`New-Item -ItemType Directory -Path ${psQuote(fullPath)} -Force -ErrorAction Stop | Out-Null`, "mkdir", ["-p", fullPath], on);
+const fsExists = (fullPath, on) =>
+  execFs(`if (Test-Path -LiteralPath ${psQuote(fullPath)}) { exit 0 } else { exit 1 }`, "test", ["-e", fullPath], on);
+const fsCreateFile = (fullPath, on) =>
+  execFs(
+    `$p = ${psQuote(fullPath)}; $d = [IO.Path]::GetDirectoryName($p); if ($d) { New-Item -ItemType Directory -Path $d -Force -ErrorAction Stop | Out-Null }; New-Item -ItemType File -Path $p -Force -ErrorAction Stop | Out-Null`,
+    "sh",
+    ["-c", 'mkdir -p "$(dirname "$1")" && : > "$1"', "create", fullPath],
+    on,
+  );
+const fsMove = (srcFull, destFull, on) =>
+  execFs(
+    `$s = ${psQuote(srcFull)}; $d = ${psQuote(destFull)}; if (Test-Path -LiteralPath $d) { [Console]::Error.WriteLine('Target already exists.'); exit 1 }; Move-Item -LiteralPath $s -Destination $d -ErrorAction Stop`,
+    "mv",
+    ["-n", srcFull, destFull],
+    on,
+  );
+const fsDelete = (fullPath, on) =>
+  execFs(`Remove-Item -LiteralPath ${psQuote(fullPath)} -Recurse -Force -ErrorAction Stop`, "rm", ["-rf", fullPath], on);
+const fsCopyPaste = (srcFull, destDir, stem, ext, origName, on) =>
+  execFs(
+    `$src = ${psQuote(srcFull)}; $dir = ${psQuote(destDir)}; $stem = ${psExpr(stem)}; $ext = ${psExpr(ext)}; $orig = ${psExpr(origName)}; $cand = Join-Path $dir $orig; if (Test-Path -LiteralPath $cand) { $cand = Join-Path $dir ($stem + ' copy' + $ext); $n = 2; while (Test-Path -LiteralPath $cand) { $cand = Join-Path $dir ($stem + ' copy ' + $n + $ext); $n++ } }; Copy-Item -LiteralPath $src -Destination $cand -Recurse -Force -ErrorAction Stop; [Console]::Out.Write($cand)`,
+    "sh",
+    [
+      "-c",
+      [
+        'src="$1"; dir="$2"; stem="$3"; ext="$4"; orig="$5"',
+        'cand="$dir/$orig"',
+        'if [ -e "$cand" ]; then',
+        '  cand="$dir/$stem copy$ext"',
+        '  n=2',
+        '  while [ -e "$cand" ]; do cand="$dir/$stem copy $n$ext"; n=$((n + 1)); done',
+        'fi',
+        'cp -R "$src" "$cand" && printf "%s" "$cand"',
+      ].join("\n"),
+      "paste",
+      srcFull,
+      destDir,
+      stem,
+      ext,
+      origName,
+    ],
+    on,
+  );
+
 async function directory(path, on) {
   const windowsDirectory = async () => {
-    const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
+    const r = await psRun("& { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } " + psQuote(path), on);
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
   };
-  if (!on && window()?.platform === "windows") return windowsDirectory();
+  if (!on && isWindows()) return windowsDirectory();
   const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
   let r;
   try {
@@ -414,7 +531,7 @@ export default class RepoPanel extends View {
   }
 
   async loadFolder(path, context) {
-    const entries = await directory(path ? `${context.cwd}/${path}` : context.cwd, context.on);
+    const entries = await directory(path ? joinFs(context.cwd, path) : context.cwd, context.on);
     if (!this.current(context) || (path && !this.folders.has(path))) return;
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
     this.entries.set(
@@ -424,6 +541,14 @@ export default class RepoPanel extends View {
         .sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)),
     );
     if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
+  }
+
+  pruneFolder(path) {
+    for (const folder of [...this.folders]) {
+      if (folder !== path && !folder.startsWith(`${path}/`)) continue;
+      this.folders.delete(folder);
+      this.entries.delete(folder);
+    }
   }
 
   async readMarks(root, context) {
@@ -493,7 +618,7 @@ export default class RepoPanel extends View {
       this.changes = {};
       this.multiRepos = [];
       this.revealed = null;
-      this.saved.set(next, { folders: this.folders });
+      if (this.context?.key) this.saved.set(this.context.key, { folders: this.folders });
       this.context = { key: next, ...found, dirtyAt: 0 };
       this.entries = new Map();
       this.folders = new Set(saved?.folders ?? []);
@@ -557,7 +682,15 @@ export default class RepoPanel extends View {
         if (this.tab === "files") {
           for (const path of ["", ...this.folders]) {
             if (!this.current(context)) return;
-            await this.loadFolder(path, context);
+            try {
+              await this.loadFolder(path, context);
+            } catch (e) {
+              if (path && isNotFoundError(e)) {
+                this.pruneFolder(path);
+                continue;
+              }
+              throw e;
+            }
           }
         }
         this.error = null;
@@ -587,7 +720,8 @@ export default class RepoPanel extends View {
           try {
             await this.loadFolder(path, context);
           } catch (e) {
-            if (this.current(context)) this.error = String(e);
+            if (isNotFoundError(e)) this.pruneFolder(path);
+            else if (this.current(context)) this.error = String(e);
           } finally {
             if (this.context === context) this.pending.delete(path);
             cx.notify();
@@ -1512,7 +1646,20 @@ export default class RepoPanel extends View {
   }
 
   async findMmdc() {
-    if (window()?.platform === "windows") return { path: "mmdc", shell: null };
+    if (window()?.platform === "windows") {
+      const r = await exec("where.exe", ["mmdc"]).catch(() => null);
+      if (r?.code === 0) {
+        const lines = r.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+        const cmd = lines.find((line) => /\.cmd$/i.test(line)) ?? lines.find((line) => /\.exe$/i.test(line)) ?? lines[0];
+        if (cmd) return { path: cmd, shell: null };
+      }
+      const probe = await psRun(
+        "$c = @(\"$env:APPDATA\\npm\\mmdc.cmd\", \"$env:USERPROFILE\\.local\\bin\\mmdc.cmd\", \"$env:USERPROFILE\\scoop\\shims\\mmdc.cmd\"); $found = $c | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1; if ($found) { [Console]::Out.Write($found) }",
+        null,
+      ).catch(() => null);
+      const found = probe?.stdout?.trim();
+      return found ? { path: found, shell: null } : null;
+    }
     const first = (result) =>
       result?.stdout.split("\n").map((line) => line.trim()).find((line) => /(^|[/\\])mmdc(\.cmd)?$/.test(line)) ?? null;
     const found = first(await exec("sh", ["-c", "command -v mmdc"]).catch(() => null));
@@ -1571,12 +1718,23 @@ export default class RepoPanel extends View {
   }
 
   async puppeteerArgs() {
-    if (window()?.platform !== "macos") return [];
-    const chrome = await exec("sh", ["-c", `test -x "${CHROME}"`]).catch(() => null);
-    if (chrome?.code !== 0) return [];
-    await exec("mkdir", ["-p", `${appHome()}/${DIAGRAM_DIR}`]);
-    const path = `${appHome()}/${DIAGRAM_DIR}/puppeteer.json`;
-    await writeTextFile(path, JSON.stringify({ executablePath: CHROME }), await readTextFile(path));
+    const plat = window()?.platform;
+    let executablePath = null;
+    if (plat === "macos") {
+      const chrome = await exec("sh", ["-c", `test -x "${CHROME}"`]).catch(() => null);
+      if (chrome?.code === 0) executablePath = CHROME;
+    } else if (plat === "windows") {
+      const probe = await psRun(
+        "$c = @('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe','C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',\"$env:LOCALAPPDATA\\Google\\Chrome\\Application\\chrome.exe\",'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe','C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'); $found = $c | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1; if ($found) { [Console]::Out.Write($found) }",
+        null,
+      ).catch(() => null);
+      executablePath = probe?.stdout?.trim() || null;
+    }
+    if (!executablePath) return [];
+    const dir = joinFs(appHome(), DIAGRAM_DIR);
+    await fsMkdir(dir, null);
+    const path = joinFs(dir, "puppeteer.json");
+    await writeTextFile(path, JSON.stringify({ executablePath }), await readTextFile(path));
     return ["-p", "puppeteer.json"];
   }
 
@@ -1586,8 +1744,8 @@ export default class RepoPanel extends View {
     this.diagrams[id] = "rendering";
     cx.notify();
     try {
-      const dir = `${appHome()}/${DIAGRAM_DIR}`;
-      await exec("mkdir", ["-p", dir]);
+      const dir = joinFs(appHome(), DIAGRAM_DIR);
+      await fsMkdir(dir, null);
       if ((await readTextFile(`${dir}/${name}.svg`)) === null) {
         const write = async (file, text) => writeTextFile(`${dir}/${file}`, text, await readTextFile(`${dir}/${file}`));
         await write(`${name}.mmd`, `${code}\n`);
@@ -1993,26 +2151,17 @@ export default class RepoPanel extends View {
       if (id) closeOverlay(id);
       return;
     }
-    const destDir = isDir ? targetFull : (targetFull.slice(0, targetFull.lastIndexOf("/")) || targetFull);
+    const destDir = isDir ? targetFull : (parentOf(targetFull) || targetFull);
     const destDirRel = isDir ? targetRel : (targetRel.includes("/") ? targetRel.slice(0, targetRel.lastIndexOf("/")) : "");
     const origName = src.name || baseName(src.fullPath);
     const dot = !src.isDir ? origName.lastIndexOf(".") : -1;
     const stem = dot > 0 ? origName.slice(0, dot) : origName;
     const ext = dot > 0 ? origName.slice(dot) : "";
-    const script = [
-      'src="$1"; dir="$2"; stem="$3"; ext="$4"; orig="$5"',
-      'cand="$dir/$orig"',
-      'if [ -e "$cand" ]; then',
-      '  cand="$dir/$stem copy$ext"',
-      '  n=2',
-      '  while [ -e "$cand" ]; do cand="$dir/$stem copy $n$ext"; n=$((n + 1)); done',
-      'fi',
-      'cp -R "$src" "$cand" && printf "%s" "$cand"',
-    ].join("\n");
+    const on = this.context?.on ?? null;
     // IMPORTANT: await exec() BEFORE closeOverlay(id) — closing a mod overlay cancels pending calls.
     cx.spawn(async () => {
       try {
-        const res = await exec("sh", ["-c", script, "paste", src.fullPath, destDir, stem, ext, origName]);
+        const res = await fsCopyPaste(src.fullPath, destDir, stem, ext, origName, on);
         if (res.code !== 0 || !res.stdout) {
           notify({ title: "Paste failed", body: String(res.stderr || res.stdout || `exit ${res.code}`).trim(), level: "error" });
         } else {
@@ -2044,16 +2193,17 @@ export default class RepoPanel extends View {
     const ctx = this.createCtx;
     if (!ctx) return;
     const name = ctx.inputState.value().trim();
-    if (!name || name.includes("/") || name === "." || name === "..") {
-      ctx.error = "Enter a valid name (no '/').";
+    if (isInvalidName(name)) {
+      ctx.error = "Enter a valid name (no '/' or '\\').";
       cx.notify();
       return;
     }
-    const targetFull = `${ctx.dirFull}/${name}`;
+    const targetFull = joinFs(ctx.dirFull, name);
     const targetRel = ctx.dirRel ? `${ctx.dirRel}/${name}` : name;
+    const on = this.context?.on ?? null;
     cx.spawn(async (cx) => {
       if (ctx.kind === "new-folder") {
-        const r = await exec("mkdir", ["-p", targetFull]).catch((e) => ({ code: 1, stderr: String(e) }));
+        const r = await fsMkdir(targetFull, on).catch((e) => ({ code: 1, stderr: String(e) }));
         if (r.code !== 0) {
           ctx.error = String(r.stderr || r.stdout || "Failed to create folder").trim();
           cx.notify();
@@ -2063,13 +2213,13 @@ export default class RepoPanel extends View {
         setShared(TREE_REFRESH_KEY, Date.now());
         notify({ title: "Folder created", body: targetRel, level: "success", timeout: 1800 });
       } else {
-        const exists = await exec("test", ["-e", targetFull]).catch(() => ({ code: 1 }));
+        const exists = await fsExists(targetFull, on).catch(() => ({ code: 1 }));
         if (exists?.code === 0) {
           ctx.error = `'${name}' already exists.`;
           cx.notify();
           return;
         }
-        const r = await exec("sh", ["-c", 'mkdir -p "$(dirname "$1")" && : > "$1"', "create", targetFull]).catch((e) => ({ code: 1, stderr: String(e) }));
+        const r = await fsCreateFile(targetFull, on).catch((e) => ({ code: 1, stderr: String(e) }));
         if (r.code !== 0) {
           ctx.error = String(r.stderr || r.stdout || "Failed to create file").trim();
           cx.notify();
@@ -2176,23 +2326,23 @@ export default class RepoPanel extends View {
     const ctx = this.inlineForm;
     if (!ctx) return;
     const val = ctx.inputState.value().trim();
-    if (!val || val.includes("/") || val === "." || val === "..") {
-      ctx.error = "Enter a valid name (no '/').";
+    if (isInvalidName(val)) {
+      ctx.error = "Enter a valid name (no '/' or '\\').";
       cx.notify();
       return;
     }
+    const on = this.context?.on ?? null;
     if (ctx.kind === "rename") {
       if (val === ctx.name) {
         this.closeInlineForm(cx);
         return;
       }
-      const lastSlash = ctx.fullPath.lastIndexOf("/");
-      const parent = lastSlash > 0 ? ctx.fullPath.slice(0, lastSlash) : "";
-      const newFull = `${parent}/${val}`;
+      const parent = parentOf(ctx.fullPath);
+      const newFull = joinFs(parent, val);
       const relSlash = ctx.relPath.lastIndexOf("/");
       const newRel = relSlash >= 0 ? `${ctx.relPath.slice(0, relSlash)}/${val}` : val;
       cx.spawn(async (cx) => {
-        const r = await exec("mv", ["-n", ctx.fullPath, newFull]).catch((e) => ({ code: 1, stderr: String(e) }));
+        const r = await fsMove(ctx.fullPath, newFull, on).catch((e) => ({ code: 1, stderr: String(e) }));
         if (r.code !== 0) {
           if (this.inlineForm) this.inlineForm.error = String(r.stderr || r.stdout || "Rename failed").trim();
           cx.notify();
@@ -2200,7 +2350,7 @@ export default class RepoPanel extends View {
         }
         const pv = shared(PREVIEW_KEY);
         if (pv?.base && pv?.path) {
-          const pvFull = `${pv.base}/${pv.path}`;
+          const pvFull = joinFs(pv.base, pv.path);
           if (pvFull === ctx.fullPath) setShared(PREVIEW_KEY, { ...pv, path: newRel, seq: Date.now() });
           else if (pvFull.startsWith(`${ctx.fullPath}/`)) {
             setShared(PREVIEW_KEY, { ...pv, path: `${newRel}/${pvFull.slice(ctx.fullPath.length + 1)}`, seq: Date.now() });
@@ -2215,11 +2365,11 @@ export default class RepoPanel extends View {
       });
       return;
     }
-    const targetFull = `${ctx.fullPath}/${val}`;
+    const targetFull = joinFs(ctx.fullPath, val);
     const targetRel = ctx.relPath ? `${ctx.relPath}/${val}` : val;
     cx.spawn(async (cx) => {
       if (ctx.kind === "new-folder") {
-        const r = await exec("mkdir", ["-p", targetFull]).catch((e) => ({ code: 1, stderr: String(e) }));
+        const r = await fsMkdir(targetFull, on).catch((e) => ({ code: 1, stderr: String(e) }));
         if (r.code !== 0) {
           if (this.inlineForm) this.inlineForm.error = String(r.stderr || r.stdout || "Failed to create folder").trim();
           cx.notify();
@@ -2232,13 +2382,13 @@ export default class RepoPanel extends View {
         this.treeFocus?.focus();
         cx.notify();
       } else {
-        const exists = await exec("test", ["-e", targetFull]).catch(() => ({ code: 1 }));
+        const exists = await fsExists(targetFull, on).catch(() => ({ code: 1 }));
         if (exists?.code === 0) {
           if (this.inlineForm) this.inlineForm.error = `'${val}' already exists.`;
           cx.notify();
           return;
         }
-        const r = await exec("sh", ["-c", 'mkdir -p "$(dirname "$1")" && : > "$1"', "create", targetFull]).catch((e) => ({ code: 1, stderr: String(e) }));
+        const r = await fsCreateFile(targetFull, on).catch((e) => ({ code: 1, stderr: String(e) }));
         if (r.code !== 0) {
           if (this.inlineForm) this.inlineForm.error = String(r.stderr || r.stdout || "Failed to create file").trim();
           cx.notify();
@@ -2394,16 +2544,18 @@ export default class RepoPanel extends View {
   confirmInlineDelete(cx) {
     const ctx = this.inlineDelete;
     if (!ctx) return;
+    const on = this.context?.on ?? null;
     cx.spawn(async (cx) => {
-      const r = await exec("rm", ["-rf", ctx.fullPath]).catch((e) => ({ code: 1, stderr: String(e) }));
+      const r = await fsDelete(ctx.fullPath, on).catch((e) => ({ code: 1, stderr: String(e) }));
       if (r.code !== 0) {
         if (this.inlineDelete) this.inlineDelete.error = String(r.stderr || r.stdout || "Delete failed").trim();
         cx.notify();
         return;
       }
+      this.pruneFolder(ctx.relPath);
       const pv = shared(PREVIEW_KEY);
       if (pv?.base && pv?.path) {
-        const pvFull = `${pv.base}/${pv.path}`;
+        const pvFull = joinFs(pv.base, pv.path);
         if (pvFull === ctx.fullPath || pvFull.startsWith(`${ctx.fullPath}/`)) {
           setShared(PREVIEW_KEY, null);
           const pvPane = panes().find((p) => p.mod === "multi-repo-explorer");
@@ -2522,8 +2674,8 @@ export default class RepoPanel extends View {
     const ctx = this.renameCtx;
     if (!ctx) return;
     const nextName = ctx.inputState.value().trim();
-    if (!nextName || nextName.includes("/")) {
-      ctx.error = "Enter a valid file or folder name (no '/').";
+    if (isInvalidName(nextName)) {
+      ctx.error = "Enter a valid file or folder name (no '/' or '\\').";
       cx.notify();
       return;
     }
@@ -2532,13 +2684,13 @@ export default class RepoPanel extends View {
       if (id) closeOverlay(id);
       return;
     }
-    const lastSlash = ctx.fullPath.lastIndexOf("/");
-    const parent = lastSlash > 0 ? ctx.fullPath.slice(0, lastSlash) : "";
-    const newFull = `${parent}/${nextName}`;
+    const parent = parentOf(ctx.fullPath);
+    const newFull = joinFs(parent, nextName);
     const relSlash = ctx.relPath.lastIndexOf("/");
     const newRel = relSlash >= 0 ? `${ctx.relPath.slice(0, relSlash)}/${nextName}` : nextName;
+    const on = this.context?.on ?? null;
     cx.spawn(async (cx) => {
-      const r = await exec("mv", ["-n", ctx.fullPath, newFull]).catch((e) => ({ code: 1, stderr: String(e) }));
+      const r = await fsMove(ctx.fullPath, newFull, on).catch((e) => ({ code: 1, stderr: String(e) }));
       if (r.code !== 0) {
         ctx.error = String(r.stderr || r.stdout || "Rename failed").trim();
         cx.notify();
@@ -2547,7 +2699,7 @@ export default class RepoPanel extends View {
       setShared(TREE_REFRESH_KEY, Date.now());
       const pv = shared(PREVIEW_KEY);
       if (pv?.base && pv?.path) {
-        const pvFull = `${pv.base}/${pv.path}`;
+        const pvFull = joinFs(pv.base, pv.path);
         if (pvFull === ctx.fullPath) {
           setShared(PREVIEW_KEY, { ...pv, path: newRel, seq: Date.now() });
         } else if (pvFull.startsWith(`${ctx.fullPath}/`)) {
@@ -2564,8 +2716,9 @@ export default class RepoPanel extends View {
   confirmDelete(cx) {
     const ctx = this.deleteCtx;
     if (!ctx) return;
+    const on = this.context?.on ?? null;
     cx.spawn(async (cx) => {
-      const r = await exec("rm", ["-rf", ctx.fullPath]).catch((e) => ({ code: 1, stderr: String(e) }));
+      const r = await fsDelete(ctx.fullPath, on).catch((e) => ({ code: 1, stderr: String(e) }));
       if (r.code !== 0) {
         ctx.error = String(r.stderr || r.stdout || "Delete failed").trim();
         cx.notify();
@@ -2574,7 +2727,7 @@ export default class RepoPanel extends View {
       setShared(TREE_REFRESH_KEY, Date.now());
       const pv = shared(PREVIEW_KEY);
       if (pv?.base && pv?.path) {
-        const pvFull = `${pv.base}/${pv.path}`;
+        const pvFull = joinFs(pv.base, pv.path);
         if (pvFull === ctx.fullPath || pvFull.startsWith(`${ctx.fullPath}/`)) {
           setShared(PREVIEW_KEY, null);
           const pvPane = panes().find((p) => p.mod === "multi-repo-explorer");
@@ -2705,13 +2858,7 @@ export default class RepoPanel extends View {
 
   copyToClipboard(text, label) {
     const id = props()?.overlay;
-    const plat = window()?.platform;
-    const cmd = plat === "windows"
-      ? exec("powershell", ["-NoProfile", "-Command", "Set-Clipboard -Value $args[0]", text])
-      : plat === "linux"
-        ? exec("sh", ["-c", 'printf %s "$1" | (xclip -selection clipboard 2>/dev/null || wl-copy)', "copy", text])
-        : exec("sh", ["-c", 'printf %s "$1" | pbcopy', "copy", text]);
-    cmd.then((r) => {
+    writeClipboard(text).then((r) => {
       if (r.code === 0) notify({ title: label, body: text, level: "success", timeout: 1800 });
       else notify({ title: "Copy failed", body: String(r.stderr || r.stdout || `exit ${r.code}`).trim(), level: "error" });
     }).catch((e) => {
@@ -2723,10 +2870,18 @@ export default class RepoPanel extends View {
 
   revealInFinder(fullPath) {
     const id = props()?.overlay;
-    exec("open", ["-R", fullPath]).then((r) => {
-      if (r.code !== 0) notify({ title: "Open in Finder failed", body: String(r.stderr || r.stdout || `exit ${r.code}`).trim(), level: "error" });
+    const plat = window()?.platform;
+    const failLabel = plat === "windows" ? "Open in Explorer failed" : plat === "linux" ? "Open in File Manager failed" : "Open in Finder failed";
+    const promise = plat === "windows"
+      ? exec("explorer.exe", ["/select," + String(fullPath ?? "").replace(/\//g, "\\")])
+      : plat === "linux"
+        ? exec("xdg-open", [parentOf(fullPath) || fullPath])
+        : exec("open", ["-R", fullPath]);
+    promise.then((r) => {
+      // explorer.exe often exits with code 1 even when it opens the folder successfully.
+      if (plat !== "windows" && r.code !== 0) notify({ title: failLabel, body: String(r.stderr || r.stdout || `exit ${r.code}`).trim(), level: "error" });
     }).catch((e) => {
-      notify({ title: "Open in Finder failed", body: String(e?.message ?? e), level: "error" });
+      notify({ title: failLabel, body: String(e?.message ?? e), level: "error" });
     }).finally(() => {
       if (id) closeOverlay(id);
     });
@@ -2737,6 +2892,8 @@ export default class RepoPanel extends View {
     const isRoot = !relPath;
     const clip = shared(CLIPBOARD_KEY);
     const hasClip = Boolean(clip?.fullPath);
+    const plat = window()?.platform;
+    const revealLabel = plat === "windows" ? "Open in Explorer" : plat === "linux" ? "Open in File Manager" : "Open in Finder";
     const close = () => {
       const id = props()?.overlay;
       if (id) closeOverlay(id);
@@ -2774,7 +2931,7 @@ export default class RepoPanel extends View {
           .child(div().mx(7).my(4).h(1).bg(t.border))
           .child(item("bfp-ctx-copy-path", "Copy Path", () => this.copyToClipboard(fullPath, "Copied Path")))
           .child(item("bfp-ctx-copy-rel", "Copy Relative Path", () => this.copyToClipboard(relPath, "Copied Relative Path")))
-          .child(item("bfp-ctx-reveal", "Open in Finder", () => this.revealInFinder(fullPath))),
+          .child(item("bfp-ctx-reveal", revealLabel, () => this.revealInFinder(fullPath))),
       )
       .when(!fromChanges && Boolean(isDir), (el) =>
         el
@@ -2787,14 +2944,14 @@ export default class RepoPanel extends View {
       .when(!fromChanges && isRoot, (el) =>
         el
           .child(item("bfp-ctx-copy-path", "Copy Path", () => this.copyToClipboard(fullPath, "Copied Path")))
-          .child(item("bfp-ctx-reveal", "Open in Finder", () => this.revealInFinder(fullPath))),
+          .child(item("bfp-ctx-reveal", revealLabel, () => this.revealInFinder(fullPath))),
       )
       .when(!fromChanges && !isRoot, (el) =>
         el
           .child(div().mx(7).my(4).h(1).bg(t.border))
           .child(item("bfp-ctx-copy-path", "Copy Path", () => this.copyToClipboard(fullPath, "Copied Path")))
           .child(item("bfp-ctx-copy-rel", "Copy Relative Path", () => this.copyToClipboard(relPath, "Copied Relative Path")))
-          .child(item("bfp-ctx-reveal", "Open in Finder", () => this.revealInFinder(fullPath)))
+          .child(item("bfp-ctx-reveal", revealLabel, () => this.revealInFinder(fullPath)))
           .child(div().mx(7).my(4).h(1).bg(t.border))
           .child(item("bfp-ctx-rename", "Rename", () => this.openRenameDialog(fullPath, relPath, base)))
           .child(item("bfp-ctx-delete", "Delete", () => this.openDeleteDialog(fullPath, relPath, base), true)),
@@ -2813,16 +2970,17 @@ export default class RepoPanel extends View {
     const base = this.context?.cwd;
     if (!base || !this.canDropInto(srcRel, destDirRel)) return;
     const name = baseName(srcRel);
-    const srcFull = `${base}/${srcRel}`;
-    const destFull = destDirRel ? `${base}/${destDirRel}/${name}` : `${base}/${name}`;
+    const srcFull = joinFs(base, srcRel);
+    const destFull = destDirRel ? joinFs(joinFs(base, destDirRel), name) : joinFs(base, name);
     const destRel = destDirRel ? `${destDirRel}/${name}` : name;
+    const on = this.context?.on ?? null;
     cx.spawn(async (cx) => {
-      const exists = await exec("test", ["-e", destFull]).catch(() => ({ code: 1 }));
+      const exists = await fsExists(destFull, on).catch(() => ({ code: 1 }));
       if (exists?.code === 0) {
         notify({ title: "Move blocked", body: `'${name}' already exists in target folder.`, level: "warning", timeout: 2400 });
         return;
       }
-      const r = await exec("mv", ["-n", srcFull, destFull]).catch((e) => ({ code: 1, stderr: String(e) }));
+      const r = await fsMove(srcFull, destFull, on).catch((e) => ({ code: 1, stderr: String(e) }));
       if (r.code !== 0) {
         notify({ title: "Move failed", body: String(r.stderr || r.stdout || `exit ${r.code}`).trim(), level: "error" });
         return;
@@ -3555,11 +3713,11 @@ export default class RepoPanel extends View {
       return commitDetailView(p.commit, t, {
         remoteUrl: p.remoteUrl,
         onCopyHash: (hash) => {
-          exec("sh", ["-c", 'printf %s "$1" | pbcopy', "copy", hash]).catch(() => {});
+          writeClipboard(hash).catch(() => {});
           notify({ title: "Copied", body: hash.slice(0, 12), level: "info", timeout: 1500 });
         },
         onOpenUrl: (url) => {
-          exec("open", [url]).catch(() => {});
+          openExternal(url);
         },
         onOpenFile: (filePath, cx) => {
           this.openPreviewPayload({
@@ -3878,14 +4036,15 @@ export default class RepoPanel extends View {
             const k = String(e.key ?? "").toLowerCase();
             if (!this.context?.cwd) return;
             const base = this.context.cwd;
-            if (e.modifiers?.platform && k === "n") {
+            const mod = e.modifiers?.platform || e.modifiers?.control;
+            if (mod && k === "n") {
               cx.stop_propagation();
               const dirRel = !this.selectedPath
                 ? ""
                 : this.selectedIsDir
                   ? this.selectedPath
                   : (this.selectedPath.includes("/") ? this.selectedPath.slice(0, this.selectedPath.lastIndexOf("/")) : "");
-              const dirFull = dirRel ? `${base}/${dirRel}` : base;
+              const dirFull = dirRel ? joinFs(base, dirRel) : base;
               this.openCreateDialog("new-file", dirFull, dirRel, base);
               cx.notify();
               return;
@@ -3948,13 +4107,13 @@ export default class RepoPanel extends View {
               cx.stop_propagation();
               this.openRenameDialog(fullPath, relPath, base);
               cx.notify();
-            } else if (e.modifiers?.platform && k === "c") {
+            } else if (mod && k === "c") {
               cx.stop_propagation();
               this.copyItem(fullPath, relPath, this.selectedIsDir);
-            } else if (e.modifiers?.platform && k === "v" && shared(CLIPBOARD_KEY)?.fullPath) {
+            } else if (mod && k === "v" && shared(CLIPBOARD_KEY)?.fullPath) {
               cx.stop_propagation();
               this.pasteItem(fullPath, relPath, this.selectedIsDir, cx);
-            } else if (e.modifiers?.platform && (k === "backspace" || k === "delete")) {
+            } else if (k === "delete" || (mod && k === "backspace")) {
               cx.stop_propagation();
               this.openDeleteDialog(fullPath, relPath, base);
               cx.notify();

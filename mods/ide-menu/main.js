@@ -7,10 +7,41 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec, notify } from "herdr";
 
+function toBase64(str) {
+  const bytes = [];
+  for (let i = 0; i < str.length; i += 1) {
+    let cp = str.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+        i += 1;
+      }
+    }
+    if (cp < 0x80) bytes.push(cp);
+    else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+  }
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const n = (a << 16) | (b << 8) | c;
+    out += chars[(n >> 18) & 63];
+    out += chars[(n >> 12) & 63];
+    out += i + 1 < bytes.length ? chars[(n >> 6) & 63] : "=";
+    out += i + 2 < bytes.length ? chars[n & 63] : "=";
+  }
+  return out;
+}
+
 async function readClipboard() {
   const plat = window()?.platform;
   const r = plat === "windows"
-    ? await exec("powershell", ["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+    ? await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Clipboard -Raw"])
     : plat === "linux"
       ? await exec("sh", ["-c", "xclip -o -selection clipboard 2>/dev/null || wl-paste"])
       : await exec("pbpaste", []);
@@ -20,7 +51,7 @@ async function readClipboard() {
 async function writeClipboard(text) {
   const plat = window()?.platform;
   const r = plat === "windows"
-    ? await exec("powershell", ["-NoProfile", "-Command", "Set-Clipboard -Value $args[0]", text])
+    ? await exec("powershell", ["-NoProfile", "-Command", `Set-Clipboard -Value ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${toBase64(String(text ?? ""))}')))`])
     : plat === "linux"
       ? await exec("sh", ["-c", 'printf %s "$1" | (xclip -selection clipboard 2>/dev/null || wl-copy)', "copy", text])
       : await exec("sh", ["-c", 'printf %s "$1" | pbcopy', "copy", text]);
@@ -234,7 +265,8 @@ export default class Menu extends View {
       try {
         if (targetPane && panes().some((p) => p.pane === targetPane)) run("pane.focus", { pane: targetPane });
         run("terminal.copy");
-        await exec("sh", ["-c", "sleep 0.08"]).catch(() => null);
+        if (window()?.platform === "windows") await exec("powershell", ["-NoProfile", "-Command", "Start-Sleep -Milliseconds 120"]).catch(() => null);
+        else await exec("sh", ["-c", "sleep 0.08"]).catch(() => null);
         const raw = await readClipboard();
         const quoted = formatBlockquote(raw);
         if (!quoted) {
