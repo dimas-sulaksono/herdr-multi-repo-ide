@@ -1,0 +1,8 @@
+{
+  "global": {
+    "cmd-b": "layout.toggle:panel",
+    "cmd-shift-b": "layout.toggle:sidebar",
+    "cmd-shift-n": "space.new",
+    "cmd-alt-t": "ide-agents.reopen-tab"
+  }
+}
