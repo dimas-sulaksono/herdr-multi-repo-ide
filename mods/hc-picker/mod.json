@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "title": "Pick Terminal (hc)",
+  "focusable": true,
+  "overlay": {
+    "kind": "modal",
+    "key": "hc-picker",
+    "width": 540,
+    "height": 420
+  }
+}

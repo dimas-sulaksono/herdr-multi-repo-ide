@@ -3,7 +3,8 @@
     "cmd-b": "layout.toggle:panel",
     "cmd-shift-b": "ide-agents.cycle-sidebar",
     "cmd-shift-n": "space.new",
-    "cmd-alt-t": "ide-agents.reopen-tab"
+    "cmd-alt-t": "ide-agents.reopen-tab",
+    "cmd-shift-m": "mod.open:hc-picker"
   },
   "terminal": {
     "cmd-alt-q": "ide-agents.quote-selection"
