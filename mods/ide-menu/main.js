@@ -28,21 +28,43 @@ async function writeClipboard(text) {
 }
 
 function formatBlockquote(raw) {
-  const lines = String(raw ?? "")
-    .replace(/\r\n/g, "\n")
+  const cleaned = String(raw ?? "")
+    .replace(/\r\n?/g, "\n")
     .split("\n")
-    .map((line) =>
-      line
-        .replace(/[\u2500-\u257F\uFFFD]/g, (ch) => (ch === "│" || ch === "┃" || ch === "║" ? " | " : ""))
-        .replace(/\|/g, " | ")
-        .replace(/[ \t]{2,}/g, " ")
-        .trim()
-        .replace(/^\|+\s*|\s*\|+$/g, "")
-        .trim(),
-    )
-    .filter(Boolean);
-  if (!lines.length) return "";
-  return "\n\n" + lines.map((line) => `> ${line}`).join("\n") + "\n\n";
+    .map((line) => {
+      const hasBox = /[\u2500-\u257F\uFFFD]/.test(line);
+      if (hasBox) {
+        return line
+          .replace(/[\u2500-\u257F\uFFFD]/g, (ch) => (ch === "│" || ch === "┃" || ch === "║" ? " | " : ""))
+          .replace(/[ \t]*\|[ \t]*/g, " | ")
+          .replace(/[ \t]{2,}/g, " ")
+          .trim()
+          .replace(/^\|+\s*|\s*\|+$/g, "")
+          .trim();
+      }
+      const lead = (/^[ \t]*/.exec(line) ?? [""])[0];
+      const body = line.slice(lead.length).trimEnd();
+      if (!body) return "";
+      const normalized = body.includes("|")
+        ? body.replace(/[ \t]*\|[ \t]*/g, " | ").replace(/^[ \t]*\|[ \t]*|[ \t]*\|[ \t]*$/g, "")
+        : body;
+      return normalized.trim() ? `${lead}${normalized.trimEnd()}` : "";
+    });
+  while (cleaned.length && !cleaned[0]) cleaned.shift();
+  while (cleaned.length && !cleaned[cleaned.length - 1]) cleaned.pop();
+  const out = [];
+  let prevBlank = false;
+  for (const line of cleaned) {
+    if (!line) {
+      if (!prevBlank) out.push("");
+      prevBlank = true;
+    } else {
+      out.push(line);
+      prevBlank = false;
+    }
+  }
+  if (!out.length) return "";
+  return out.map((line) => (line ? `> ${line}` : ">")).join("\n") + "\n\n";
 }
 
 // Where a space is now: its first terminal's live folder, else where it was made.

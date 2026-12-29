@@ -302,7 +302,20 @@
               "hidden": true
             }
           ],
-          "resizable": false
+          "resizable": false,
+          "floating": [
+            {
+              "id": "quote-float",
+              "content": {
+                "mod": "quote-float",
+                "props": {
+                  "command": "ide-agents.quote-selection"
+                }
+              },
+              "edge": "bottom",
+              "align": "center"
+            }
+          ]
         },
         {
           "id": "work-bottom",

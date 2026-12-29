@@ -6,6 +6,6 @@
     "cmd-alt-t": "ide-agents.reopen-tab"
   },
   "terminal": {
-    "cmd-shift-q": "ide-agents.quote-selection"
+    "cmd-alt-q": "ide-agents.quote-selection"
   }
 }

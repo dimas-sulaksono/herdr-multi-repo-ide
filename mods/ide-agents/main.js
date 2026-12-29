@@ -132,24 +132,46 @@ export default class SpacesAgents extends View {
           : plat === "linux"
             ? await exec("sh", ["-c", "xclip -o -selection clipboard 2>/dev/null || wl-paste"])
             : await exec("pbpaste", []);
-        const lines = String(r.code === 0 ? r.stdout : "")
-          .replace(/\r\n/g, "\n")
+        const cleaned = String(r.code === 0 ? r.stdout : "")
+          .replace(/\r\n?/g, "\n")
           .split("\n")
-          .map((line) =>
-            line
-              .replace(/[\u2500-\u257F\uFFFD]/g, (ch) => (ch === "│" || ch === "┃" || ch === "║" ? " | " : ""))
-              .replace(/\|/g, " | ")
-              .replace(/[ \t]{2,}/g, " ")
-              .trim()
-              .replace(/^\|+\s*|\s*\|+$/g, "")
-              .trim(),
-          )
-          .filter(Boolean);
+          .map((line) => {
+            const hasBox = /[\u2500-\u257F\uFFFD]/.test(line);
+            if (hasBox) {
+              return line
+                .replace(/[\u2500-\u257F\uFFFD]/g, (ch) => (ch === "│" || ch === "┃" || ch === "║" ? " | " : ""))
+                .replace(/[ \t]*\|[ \t]*/g, " | ")
+                .replace(/[ \t]{2,}/g, " ")
+                .trim()
+                .replace(/^\|+\s*|\s*\|+$/g, "")
+                .trim();
+            }
+            const lead = (/^[ \t]*/.exec(line) ?? [""])[0];
+            const body = line.slice(lead.length).trimEnd();
+            if (!body) return "";
+            const normalized = body.includes("|")
+              ? body.replace(/[ \t]*\|[ \t]*/g, " | ").replace(/^[ \t]*\|[ \t]*|[ \t]*\|[ \t]*$/g, "")
+              : body;
+            return normalized.trim() ? `${lead}${normalized.trimEnd()}` : "";
+          });
+        while (cleaned.length && !cleaned[0]) cleaned.shift();
+        while (cleaned.length && !cleaned[cleaned.length - 1]) cleaned.pop();
+        const lines = [];
+        let prevBlank = false;
+        for (const line of cleaned) {
+          if (!line) {
+            if (!prevBlank) lines.push("");
+            prevBlank = true;
+          } else {
+            lines.push(line);
+            prevBlank = false;
+          }
+        }
         if (!lines.length) {
           notify({ title: "Quote Selection", body: "No text selected or clipboard is empty.", level: "warning", timeout: 1800 });
           return;
         }
-        const quoted = "\n\n" + lines.map((line) => `> ${line}`).join("\n") + "\n\n";
+        const quoted = lines.map((line) => (line ? `> ${line}` : ">")).join("\n") + "\n\n";
         const w = plat === "windows"
           ? await exec("powershell", ["-NoProfile", "-Command", "Set-Clipboard -Value $args[0]", quoted])
           : plat === "linux"
