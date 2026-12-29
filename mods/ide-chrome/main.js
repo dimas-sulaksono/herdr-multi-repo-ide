@@ -46,7 +46,18 @@ export default class WorkspaceChrome extends View {
           .when(Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading))), el => el.child(collapsed ? dot.absolute().top(5).right(6) : dot)))
         .child(row("machine", "plus", "Add machine", true, () => run("mod.open", { name: "machine-add" })));
     }
-    return h_flex().size_full().bg(t.chrome).pl(collapsed ? 6 : 14).pr(10).gap(4).items_center().text_size(13.5)
+    const cycleRightSidebar = () => {
+      const sb = find(layout(), "sidebar");
+      const width = sb?.size?.px ?? 308;
+      if (width >= 160) {
+        setShared("sidebar.width", width);
+        run("layout.resize", { id: "sidebar", px: 52 });
+      } else {
+        run("layout.hide", { id: "sidebar" });
+      }
+    };
+    return h_flex().size_full().bg(t.chrome).pl(collapsed ? 0 : 14).pr(collapsed ? 0 : 10).gap(4).items_center().text_size(13.5)
+      .when(collapsed, el => el.justify_center())
       .when(!collapsed, el => el.child(h_flex().flex_1().gap(8).items_center().child(image("frame/welcome/herdr.png").size(20).rounded(5)).child(div().font_semibold().text_color(t.foreground).child("Herdr"))))
       .when(!collapsed, el => el.child(this.button("search", svg("mods/ide-chrome/search.svg").size(15), () => run("mod.open", { name: "picker" }))))
       .child(
@@ -60,10 +71,10 @@ export default class WorkspaceChrome extends View {
           .rounded(6)
           .text_color(t.muted)
           .hover(s => s.bg(t.hover).text_color(t.foreground))
-          .tooltip("Hide Spaces & Agents (⌘⇧B)")
+          .tooltip(collapsed ? "Hide Spaces & Agents (⌘⇧B)" : "Icon only (⌘⇧B)")
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click(() => run("layout.toggle", { id: "sidebar" }))
-          .child(svg("mods/ide-chrome/panel-right.svg").size(15)),
+          .on_click(cycleRightSidebar)
+          .child(svg(`mods/ide-chrome/${collapsed ? "panel-right" : "panel-right"}.svg`).size(15)),
       );
   }
 }

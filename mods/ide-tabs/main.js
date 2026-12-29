@@ -364,7 +364,11 @@ export default class Tabs extends View {
           .accessibility_label("Show Spaces & Agents")
           .tooltip("Show Spaces & Agents (⌘⇧B)")
           .on_mouse_down("left", stop)
-          .on_click(() => run("layout.toggle", { id: "sidebar" }))
+          .on_click(() => {
+            const w = shared(sidebarWidthKey());
+            run("layout.resize", { id: "sidebar", px: expanded(w) ? w : 308 });
+            run("layout.show", { id: "sidebar" });
+          })
           .child(svg("mods/workspace-chrome/panel-right.svg").size(15))))
         .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
           .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), !windows, captionSize))

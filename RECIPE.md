@@ -18,7 +18,9 @@ A 3-panel IDE layout for Herdr with a Finder-like file explorer and rich preview
   - **PDF:** Native macOS PDFKit rendering (incremental 30-page batches + **Load more** / **Load all**), **full-document text index** searchable via `Cmd+F` (jumps to and renders unrendered matching pages), zoom (`50%–250%`) + pinch-to-zoom.
   - **Images (`.png`, `.svg`, `.jpg`, `.jpeg`, `.webp`, `.gif`):** Centered scrollable viewer bypassing the 1 MiB text limit, zoom (`50%–300%`), pinch-to-zoom, and dimensions/size footer.
   - **Diff:** Resolves the nearest parent git repository (`git -C <file-dir> rev-parse --show-toplevel`) so diffs work cleanly in multi-repo workspaces.
-- **Right sidebar (`ide-agents`, `308px`):** Minimal chrome header (`ide-chrome`) with a persistent **top-right sidebar toggle button**, left-aligned tree chevrons, `+` New Tab on space rows, **Pin Tab / Unpin Tab** (persisted, sorted to top with pin icon), pointer-state **drag-and-drop reordering** within pinned/unpinned groups, **Restart Tab**, **Rename tab**, **Close tab**, and **Copy / Paste** at the top of the terminal right-click menu (`ide-menu`).
+- **Right sidebar (`ide-agents`, `308px`):** Minimal chrome header (`ide-chrome`) with a persistent **3-state top-right sidebar toggle** (`show → icon only 52px → hide → show`, rendering centered 32×32 program icon tiles with status badges in icon-only mode), left-aligned tree chevrons, `+` New Tab on space rows, **Pin Tab / Unpin Tab** (persisted, sorted to top with pin icon), pointer-state **drag-and-drop reordering** within pinned/unpinned groups, **Restart Tab**, **Rename tab**, **Close tab**, and **Copy / Paste / Quote Selection** at the top of the terminal right-click menu (`ide-menu`).
+- **Terminal pane header (`ide-pane`):** Shows `[icon] <Provider>  <Tab Name>  [git...]  [folder] <full path from $HOME>` (no duplicate folder names), and middle-truncated preview filename (`basename`) with right-click context menu for preview panes.
+- **Terminal `Cmd+Click` link handler (`multi-repo-explorer/link.js`):** Clicking verified local file paths (with optional `:line`/`:col` or OSC 8 `file://`) opens them directly in the **left Preview Split** instead of an external OS editor, falling through (`"pass"`) for remote or unresolved paths.
 - **Top bar (`ide-tabs`):** Minimal bar with macOS traffic lights, **Files / Changes** toggles on the far left, horizontal tabs hidden (managed in the right sidebar), and right-sidebar restore button when collapsed.
 
 ## Shortcuts
@@ -26,9 +28,10 @@ A 3-panel IDE layout for Herdr with a Finder-like file explorer and rich preview
 | Key | Scope | Action |
 |---|---|---|
 | `cmd-b` | global | Toggle left Files/Changes panel |
-| `cmd-shift-b` | global | Toggle right Spaces & Agents sidebar |
+| `cmd-shift-b` | global | Cycle right Spaces & Agents sidebar (`show → icon only → hide`) |
 | `cmd-shift-n` | global | New space (frees `cmd-n` for New File) |
 | `cmd-alt-t` | global | Reopen last closed Claude tab |
+| `cmd-shift-q` | terminal | Quote Selection (formats selection as Markdown `> blockquote` + `\n\n` into input) |
 | `↑` / `↓` / `←` / `→` | Files tree | Navigate rows, expand/collapse folders, jump to parent |
 | `Space` | Files tree | Preview selected file (keeps tree focus) |
 | `Enter` | Files tree | Rename selected file/folder (in-tree modal) |

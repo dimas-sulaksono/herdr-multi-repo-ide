@@ -2,5 +2,11 @@
   "version": "0.6.0",
   "place": "none",
   "title": "Multi-Repo Sidebar",
-  "focusable": true
+  "focusable": true,
+  "link_handlers": [
+    {
+      "kind": "file",
+      "pattern": ".+"
+    }
+  ]
 }

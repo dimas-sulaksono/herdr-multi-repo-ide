@@ -1,8 +1,11 @@
 {
   "global": {
     "cmd-b": "layout.toggle:panel",
-    "cmd-shift-b": "layout.toggle:sidebar",
+    "cmd-shift-b": "ide-agents.cycle-sidebar",
     "cmd-shift-n": "space.new",
     "cmd-alt-t": "ide-agents.reopen-tab"
+  },
+  "terminal": {
+    "cmd-shift-q": "ide-agents.quote-selection"
   }
 }

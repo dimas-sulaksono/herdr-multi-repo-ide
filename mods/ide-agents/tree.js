@@ -3,7 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { run, setShared, shared } from "herdr";
 import { chevron, statusDot } from "./rows.js";
 import { givenTabName, liveTitle, setOpen, shortName, showShells, urgent } from "./util.js";
-import { agentRow } from "./agent-row.js";
+import { agentRow, compactAgentRow } from "./agent-row.js";
 import { pinnedSet } from "./agent-menu.js";
 
 const TAB_ORDER_KEY = "ide-agents.tabOrder";
@@ -183,6 +183,16 @@ function tabRow(space, tab, shown, open, isPinned, ordered, ctx) {
     .when(isPinned, (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(10).flex_none().text_color(t.accent)))
     .when(!open, (el) => el.child(tabSummary(shown, t)));
   return withTabDrag(row, space, tab.id, isPinned, ordered, ctx);
+}
+
+export function compactTabTree(space, tabs, ctx) {
+  const pinned = pinnedSet();
+  const ordered = sortTabs(space, tabs, pinned);
+  return ordered.flatMap(({ tab, entries }) => {
+    const isPinned = pinned.has(tab.id);
+    const shown = visible(entries);
+    return shown.map((e) => compactAgentRow({ ...e, pinned: isPinned }, ctx));
+  });
 }
 
 export function tabTree(space, tabs, ctx) {

@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { openOverlay, panes, props, run, shared, theme, window } from "herdr";
+import { openOverlay, panes, props, run, shared, spaces, theme, window } from "herdr";
 import { refreshRepo, repoError, repoOf } from "./git.js";
 import { promptLine } from "./prompt.js";
 
@@ -34,6 +34,15 @@ function middleTruncate(name, maxLen = 26) {
   }
   const half = Math.max(4, Math.floor((maxLen - 1) / 2));
   return `${s.slice(0, half)}…${s.slice(-(maxLen - 1 - half))}`;
+}
+
+function tabNameOf(p) {
+  if (!p?.tab) return null;
+  for (const s of spaces()) {
+    const tab = (s.tabs ?? []).find((t) => t.id === p.tab);
+    if (tab?.name) return /^\d+$/.test(tab.name) ? `Tab ${tab.name}` : tab.name;
+  }
+  return null;
 }
 
 function previewInfo(p) {
@@ -149,7 +158,7 @@ export default class PromptPane extends View {
           .child(nameOf(p)),
       )
       .when(p.zoomed, (el) => el.child(zoomChip(t, p, panes())))
-      .child(promptLine(t, p.cwd, repoOf(p.cwd), p.branch))
+      .child(promptLine(t, p.cwd, repoOf(p.cwd), p.branch, tabNameOf(p)))
       .when(Boolean(mark), (el) => el.child(mark))
       .when(this.hovered, (el) => el.children(this.hoverButtons(t, p)));
   }

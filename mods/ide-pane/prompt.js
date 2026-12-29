@@ -61,11 +61,11 @@ function pathSegment(t, cwd) {
     .child(div().min_w(0).truncate().text_color(t.ansi6).child(rel));
 }
 
-export function promptLine(t, cwd, repo, fallbackBranch) {
-  const dir = dirLabel(cwd, repo);
+export function promptLine(t, cwd, repo, fallbackBranch, tabName = null) {
+  const label = tabName || dirLabel(cwd, repo);
   const path = pathSegment(t, cwd);
   return h_flex().flex_1().min_w(0).gap(6).items_center().overflow_hidden()
-    .when(Boolean(dir), (e) => e.child(seg(dir, t.ansi6, true)))
+    .when(Boolean(label), (e) => e.child(seg(label, t.ansi6, true)))
     .children(gitSegments(t, repo, fallbackBranch))
     .when(Boolean(path), (e) => e.child(div().w(4).flex_none()).child(path));
 }

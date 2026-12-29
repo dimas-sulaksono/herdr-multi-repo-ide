@@ -5,7 +5,33 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec } from "herdr";
+import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec, notify } from "herdr";
+
+async function readClipboard() {
+  const plat = window()?.platform;
+  const r = plat === "windows"
+    ? await exec("powershell", ["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+    : plat === "linux"
+      ? await exec("sh", ["-c", "xclip -o -selection clipboard 2>/dev/null || wl-paste"])
+      : await exec("pbpaste", []);
+  return r.code === 0 ? r.stdout : "";
+}
+
+async function writeClipboard(text) {
+  const plat = window()?.platform;
+  const r = plat === "windows"
+    ? await exec("powershell", ["-NoProfile", "-Command", "Set-Clipboard -Value $args[0]", text])
+    : plat === "linux"
+      ? await exec("sh", ["-c", 'printf %s "$1" | (xclip -selection clipboard 2>/dev/null || wl-copy)', "copy", text])
+      : await exec("sh", ["-c", 'printf %s "$1" | pbcopy', "copy", text]);
+  return r.code === 0;
+}
+
+function formatBlockquote(raw) {
+  const trimmed = String(raw ?? "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
+  if (!trimmed.trim()) return "";
+  return trimmed.split("\n").map((line) => (line.length ? `> ${line}` : ">")).join("\n") + "\n\n";
+}
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s) {
@@ -40,6 +66,7 @@ function items(p, git) {
           ? [
               ["Copy", "terminal.copy", {}],
               ["Paste", "terminal.paste", {}],
+              ["Quote Selection", "quote-selection", {}],
             ]
           : []),
         ...(inTab
@@ -87,7 +114,7 @@ function items(p, git) {
 }
 
 function menuIcon(command, args) {
-  const name = command === "terminal.copy" ? "files" : command === "terminal.paste" ? "file-text" : command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
+  const name = command === "terminal.copy" ? "files" : (command === "terminal.paste" || command === "quote-selection") ? "file-text" : command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
   return `mods/workspace-chrome/${name}.svg`;
 }
 
@@ -140,6 +167,10 @@ function formatShortcut(keys, mac) {
 
 // The key bound to a command, for the hint on the right.
 function shortcut(name, args) {
+  if (name === "quote-selection") {
+    const k = keys().find((b) => b.section === "terminal" && b.action === "ide-agents.quote-selection");
+    return formatShortcut(k?.keys, window()?.platform === "macos");
+  }
   // `pane.split:right` binds pane.split with { direction: "right" }.
   const value = args && Object.values(args)[0];
   const k = keys().find((b) => (b.section === "global" || b.section === "terminal") && (b.action === name || b.action === `${name}:${value}`));
@@ -162,9 +193,42 @@ export default class Menu extends View {
       });
   }
 
+  quoteSelection(cx) {
+    const overlayId = props()?.overlay;
+    const targetPane = props()?.target?.pane;
+    cx.spawn(async () => {
+      try {
+        if (targetPane && panes().some((p) => p.pane === targetPane)) run("pane.focus", { pane: targetPane });
+        run("terminal.copy");
+        await exec("sh", ["-c", "sleep 0.08"]).catch(() => null);
+        const raw = await readClipboard();
+        const quoted = formatBlockquote(raw);
+        if (!quoted) {
+          notify({ title: "Quote Selection", body: "No text selected or clipboard is empty.", level: "warning", timeout: 1800 });
+          return;
+        }
+        const ok = await writeClipboard(quoted);
+        if (!ok) {
+          notify({ title: "Quote Selection", body: "Could not write formatted quote to clipboard.", level: "error" });
+          return;
+        }
+        if (targetPane && panes().some((p) => p.pane === targetPane)) run("pane.focus", { pane: targetPane });
+        run("terminal.paste");
+      } catch (e) {
+        notify({ title: "Quote Selection failed", body: String(e?.message ?? e), level: "error" });
+      } finally {
+        if (overlayId) closeOverlay(overlayId);
+      }
+    });
+  }
+
   choose(i, cx) {
     const it = items(props(), this.git)[i];
     if (!it) return;
+    if (it[1] === "quote-selection") {
+      this.quoteSelection(cx);
+      return;
+    }
     closeOverlay(props()?.overlay);
     if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
     else if (it[1] === "terminal.copy" || it[1] === "terminal.paste") {
@@ -196,7 +260,7 @@ export default class Menu extends View {
       .children(
         list.map((it, i) =>
           v_flex()
-            .when(i > 0 && (it[1].endsWith(".close") || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme") || (list[i - 1][1] === "terminal.paste" && it[1] !== "terminal.paste")), el => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+            .when(i > 0 && (it[1].endsWith(".close") || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme") || (list[i - 1][1] === "quote-selection" && it[1] !== "quote-selection")), el => el.child(div().mx(7).my(4).h(1).bg(t.border)))
             .child(h_flex()
             .id(`mi-${i}`)
             .h(31)

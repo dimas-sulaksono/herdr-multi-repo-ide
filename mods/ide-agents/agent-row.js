@@ -71,6 +71,25 @@ function tipOf(e) {
   return [e.tip ?? e.label, ...gitTip(e)].filter(Boolean).join("\n");
 }
 
+export function compactAgentRow(e, ctx) {
+  const { t, focusedPane } = ctx;
+  const on = e.pane === focusedPane;
+  const key = STATUS_COLOR[e.status];
+  const fill = on ? t.selected : (key ? tint(t[key] ?? t.accent, "24") : (t.hover ?? t.border));
+  const b = badge(e, t);
+  return h_flex().w_full().py(2).justify_center().items_center().child(
+    h_flex().id(`term-${e.pane}`).relative().size(32).flex_none().rounded(8).bg(fill).items_center().justify_center()
+      .when(on, (el) => el.border_1().border_color(t.accent))
+      .hover((s) => s.bg(t.hover))
+      .cursor_pointer()
+      .tooltip(tipOf(e))
+      .on_click(() => run("pane.focus", { pane: e.pane }))
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); ctx.onAgentMenu(e); })
+      .child(programIcon(e, t))
+      .when(Boolean(b), (el) => el.child(b)),
+  );
+}
+
 export function agentRow(e, ctx) {
   const { t, focusedPane } = ctx;
   const on = e.pane === focusedPane;

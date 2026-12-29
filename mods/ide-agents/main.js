@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { agents, focused, nextCommand, notify, openOverlay, panes, playSound, props, run, setAgentOrder, setShared, spaces, terminals, theme, window, checking } from "herdr";
+import { agents, exec, focused, layout, nextCommand, notify, openOverlay, panes, playSound, props, run, setAgentOrder, setShared, shared, spaces, terminals, theme, window, checking } from "herdr";
 import { GitTracker } from "./git.js";
 import { MachineList } from "./machines.js";
 import { ClaudeSessions } from "./claude.js";
@@ -12,7 +12,7 @@ import { QuotaView } from "./quota-view.js";
 import { Inbox } from "./inbox.js";
 import { Accordion, accordionOn } from "./accordion.js";
 import { compactRow, spaceRow } from "./rows.js";
-import { entriesOf, tabTree } from "./tree.js";
+import { entriesOf, tabTree, compactTabTree } from "./tree.js";
 import { Registry, liveRecord } from "./registry.js";
 import { LostAgents } from "./lost-view.js";
 import { HealthCheck } from "./health.js";
@@ -90,7 +90,62 @@ export default class SpacesAgents extends View {
         const command = await nextCommand();
         if (command === "accordion" || command === "ide-agents.accordion") this.accordion.toggle(cx);
         else if (command === "reopen-tab" || command === "ide-agents.reopen-tab") this.reopenTab(cx);
+        else if (command === "quote-selection" || command === "ide-agents.quote-selection") this.quoteSelection(cx);
+        else if (command === "cycle-sidebar" || command === "ide-agents.cycle-sidebar") this.cycleSidebar();
         cx.notify();
+      }
+    });
+  }
+
+  findSidebar(node = layout()) {
+    if (node?.id === "sidebar") return node;
+    for (const c of node?.children ?? []) {
+      const f = this.findSidebar(c);
+      if (f) return f;
+    }
+    return null;
+  }
+
+  cycleSidebar() {
+    const sb = this.findSidebar();
+    if (!sb) return;
+    if (sb.hidden) {
+      const w = Number(shared("sidebar.width"));
+      run("layout.resize", { id: "sidebar", px: w >= 160 ? w : 308 });
+      run("layout.show", { id: "sidebar" });
+    } else if ((sb.size?.px ?? 308) >= 160) {
+      setShared("sidebar.width", sb.size?.px ?? 308);
+      run("layout.resize", { id: "sidebar", px: 52 });
+    } else {
+      run("layout.hide", { id: "sidebar" });
+    }
+  }
+
+  quoteSelection(cx) {
+    cx.spawn(async () => {
+      try {
+        run("terminal.copy");
+        await exec("sh", ["-c", "sleep 0.08"]).catch(() => null);
+        const plat = window()?.platform;
+        const r = plat === "windows"
+          ? await exec("powershell", ["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+          : plat === "linux"
+            ? await exec("sh", ["-c", "xclip -o -selection clipboard 2>/dev/null || wl-paste"])
+            : await exec("pbpaste", []);
+        const trimmed = String(r.code === 0 ? r.stdout : "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
+        if (!trimmed.trim()) {
+          notify({ title: "Quote Selection", body: "No text selected or clipboard is empty.", level: "warning", timeout: 1800 });
+          return;
+        }
+        const quoted = trimmed.split("\n").map((line) => (line.length ? `> ${line}` : ">")).join("\n") + "\n\n";
+        const w = plat === "windows"
+          ? await exec("powershell", ["-NoProfile", "-Command", "Set-Clipboard -Value $args[0]", quoted])
+          : plat === "linux"
+            ? await exec("sh", ["-c", 'printf %s "$1" | (xclip -selection clipboard 2>/dev/null || wl-copy)', "copy", quoted])
+            : await exec("sh", ["-c", 'printf %s "$1" | pbcopy', "copy", quoted]);
+        if (w.code === 0) run("terminal.paste");
+      } catch (e) {
+        notify({ title: "Quote Selection failed", body: String(e?.message ?? e), level: "error" });
       }
     });
   }
@@ -212,7 +267,7 @@ export default class SpacesAgents extends View {
 
   draw(collapsed, ctx) {
     return (r) => {
-      if (collapsed) return [compactRow(r, ctx.t)];
+      if (collapsed) return [compactRow(r, ctx.t), ...compactTabTree(r.w, r.tabs, ctx)];
       const head = spaceRow(r, ctx);
       return r.open ? [head, ...tabTree(r.w, r.tabs, { ...ctx, spaceTop: r.dirty?.top ?? null, tabDrag: this.tabDrag })] : [head];
     };
