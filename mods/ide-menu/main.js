@@ -28,9 +28,21 @@ async function writeClipboard(text) {
 }
 
 function formatBlockquote(raw) {
-  const trimmed = String(raw ?? "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
-  if (!trimmed.trim()) return "";
-  return trimmed.split("\n").map((line) => (line.length ? `> ${line}` : ">")).join("\n") + "\n\n";
+  const lines = String(raw ?? "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/[\u2500-\u257F\uFFFD]/g, (ch) => (ch === "│" || ch === "┃" || ch === "║" ? " | " : ""))
+        .replace(/\|/g, " | ")
+        .replace(/[ \t]{2,}/g, " ")
+        .trim()
+        .replace(/^\|+\s*|\s*\|+$/g, "")
+        .trim(),
+    )
+    .filter(Boolean);
+  if (!lines.length) return "";
+  return "\n\n" + lines.map((line) => `> ${line}`).join("\n") + "\n\n";
 }
 
 // Where a space is now: its first terminal's live folder, else where it was made.
