@@ -459,10 +459,16 @@ export function pdfPreview(pdf, t, zoom = 1, onZoom = () => {}, search = null, o
     );
 }
 
-export function imagePreview(img, t, zoom = 1, onZoom = () => {}) {
-  const pct = Math.round(zoom * 100);
-  const clamp = (v) => Math.max(0.5, Math.min(3.0, v));
-  const btn = (id, label, title, onClick) =>
+export function imagePreview(img, t, zoom = 1, onZoom = () => {}, opts = null) {
+  const pad = 20;
+  const availW = opts?.viewportW > pad * 2 ? opts.viewportW - pad * 2 : 0;
+  const availH = opts?.viewportH > pad * 2 ? opts.viewportH - pad * 2 : 0;
+  const clamp = (v) => Math.max(0.1, Math.min(3.0, v));
+  const fitZoom = img.w && availW > 0 ? Math.max(0.05, Math.min(3.0, availW / img.w)) : null;
+  const isFit = Boolean(opts?.fit);
+  const activeZoom = isFit && fitZoom ? fitZoom : zoom;
+  const pct = Math.round(activeZoom * 100);
+  const btn = (id, label, title, onClick, active = false) =>
     div()
       .id(id)
       .h(22)
@@ -473,9 +479,9 @@ export function imagePreview(img, t, zoom = 1, onZoom = () => {}) {
       .justify_center()
       .rounded(5)
       .text_size(11.5)
-      .text_color(t.muted)
       .cursor_pointer()
-      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .when(active, (el) => el.bg(t.selected).font_medium().text_color(t.foreground))
+      .when(!active, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
       .tooltip(title)
       .on_click(onClick)
       .child(label);
@@ -493,28 +499,36 @@ export function imagePreview(img, t, zoom = 1, onZoom = () => {}) {
     .bg(t.raised)
     .border_b(1)
     .border_color(t.border)
-    .child(btn("bfp-img-zoom-out", "−", "Zoom out (50%–300%)", (_e, cx) => onZoom(clamp(zoom / 1.15), cx)))
+    .child(btn("bfp-img-zoom-out", "−", "Zoom out (10%–300%)", (_e, cx) => onZoom(clamp(activeZoom / 1.15), cx)))
     .child(btn("bfp-img-zoom-reset", `${pct}%`, "Reset zoom to 100%", (_e, cx) => onZoom(1, cx)))
-    .child(btn("bfp-img-zoom-in", "+", "Zoom in (50%–300%)", (_e, cx) => onZoom(clamp(zoom * 1.15), cx)));
+    .child(btn("bfp-img-zoom-in", "+", "Zoom in (10%–300%)", (_e, cx) => onZoom(clamp(activeZoom * 1.15), cx)))
+    .when(Boolean(opts?.onFit), (el) =>
+      el
+        .child(div().w(1).h(16).bg(t.border).flex_none().mx(2))
+        .child(btn("bfp-img-zoom-fit", "Fit", "Fit image to tab width", (_e, cx) => opts.onFit(!isFit, cx), isFit)),
+    );
 
-  const drawW = img.w ? img.w * zoom : 560 * zoom;
-  const drawH = img.w && img.h ? img.h * zoom : null;
+  const drawW = img.w ? img.w * activeZoom : 560 * activeZoom;
+  const drawH = img.w && img.h ? img.h * activeZoom : null;
+  const overflowsX = availW <= 0 || drawW > availW;
+  const overflowsY = availH <= 0 || (drawH !== null && drawH > availH);
 
   return v_flex()
     .id("multi-repo-explorer-image-wrap")
     .flex_col()
     .flex_1()
     .min_h(0)
+    .min_w(0)
     .on_pinch((e, cx) => {
       cx.stop_propagation();
       const factor = Math.max(0.5, Math.min(2, 1 + (e.delta ?? 0)));
-      onZoom(clamp(zoom * factor), cx);
+      onZoom(clamp(activeZoom * factor), cx);
     })
     .on_scroll_wheel((e, cx) => {
       if (!e.modifiers?.control) return;
       cx.stop_propagation();
       const dy = e.delta?.y ?? (e.delta_lines?.y ?? 0) * 16;
-      onZoom(clamp(zoom * Math.exp(-dy * 0.008)), cx);
+      onZoom(clamp(activeZoom * Math.exp(-dy * 0.008)), cx);
     })
     .child(toolbar)
     .child(
@@ -522,11 +536,15 @@ export function imagePreview(img, t, zoom = 1, onZoom = () => {}) {
         .id("multi-repo-explorer-image")
         .flex_1()
         .min_h(0)
+        .min_w(0)
         .overflow_y_scroll()
         .overflow_x_scroll()
-        .p(20)
-        .items_center()
-        .justify_center()
+        .p(pad)
+        .when(overflowsX, (el) => el.items_start())
+        .when(!overflowsX, (el) => el.items_center())
+        .when(overflowsY, (el) => el.justify_start())
+        .when(!overflowsY, (el) => el.justify_center())
+        .when(Boolean(opts?.onResize), (el) => el.on_size_change((sz, cx) => opts.onResize(sz, cx)))
         .child(
           div()
             .flex_none()

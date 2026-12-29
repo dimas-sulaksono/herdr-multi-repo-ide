@@ -50,8 +50,13 @@ export function parseNumstat(text) {
 
 export function parsePorcelain(text) {
   const out = new Map();
-  for (const entry of String(text ?? "").split("\0")) {
-    if (entry.length > 3) out.set(entry.slice(3), entry.slice(0, 2));
+  const parts = String(text ?? "").split("\0");
+  for (let i = 0; i < parts.length; i += 1) {
+    const entry = parts[i];
+    if (entry.length <= 3) continue;
+    const xy = entry.slice(0, 2);
+    out.set(entry.slice(3), xy);
+    if (xy.includes("R") || xy.includes("C")) i += 1;
   }
   return out;
 }

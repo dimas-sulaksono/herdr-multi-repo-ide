@@ -46,6 +46,16 @@ import { resolveLink } from "./links.js";
 import { locate, locationKey } from "./location.js";
 import { diagramId, splitMermaid } from "./mermaid.js";
 import { buildTree, treeRows } from "./tree.js";
+import { repoCommitBox } from "./git-commit.js";
+import {
+  COMMIT_DETAIL_FORMAT,
+  DEFAULT_GRAPH_LIMIT,
+  GRAPH_LOG_FORMAT,
+  commitDetailView,
+  graphSection,
+  parseCommitDetail,
+  parseGraphLog,
+} from "./git-graph.js";
 import {
   IMAGE_CACHE_DIR,
   OFFICE_CACHE_DIR,
@@ -74,6 +84,7 @@ const DELETE_REQUEST_KEY = "multi-repo-explorer.deleteRequest";
 const FORM_REQUEST_KEY = "multi-repo-explorer.formRequest";
 const EXPAND_FOLDER_KEY = "multi-repo-explorer.expandFolder";
 const CLIPBOARD_KEY = "multi-repo-explorer.clipboard";
+const GRAPH_HEIGHT_KEY = "multi-repo-explorer.graphHeight";
 
 function middleTruncate(name, maxLen = 28) {
   const s = String(name ?? "");
@@ -101,7 +112,10 @@ const DIAGRAM_CONFIG = {
 const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const WEB = /^https?:|mailto:/i;
 const wideGlyph = /[\p{Ideographic}\p{Emoji_Presentation}\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6]/gu;
-const baseName = (path) => (path ? path.split(/[\\/]/).pop() : "");
+const baseName = (path) => {
+  const s = String(path ?? "").replace(/[\\/]+$/, "");
+  return s ? s.split(/[\\/]/).pop() : "";
+};
 const extOf = (path) => (path.includes(".") ? path.split(".").pop() : "txt");
 const isMarkdown = (path) => ["md", "markdown"].includes(extOf(path));
 const rowHeight = (size) => Math.ceil(size * 1.8);
@@ -214,6 +228,24 @@ export default class RepoPanel extends View {
     this.marks = new Map();
     this.changes = {};
     this.multiRepos = [];
+    this.graphRepos = [];
+    this.graph = {
+      open: true,
+      repoRoot: null,
+      pickerOpen: false,
+      commits: [],
+      maxLanes: 1,
+      selectedHash: null,
+      limit: DEFAULT_GRAPH_LIMIT,
+      hasMore: false,
+      loading: false,
+      busyOp: null,
+      error: null,
+      height: Math.max(120, Math.min(720, Number(shared(GRAPH_HEIGHT_KEY)) || 280)),
+      resizing: false,
+    };
+    this.graphResize = { active: false, startY: 0, startH: 280 };
+    this.repoCommits = new Map();
     this.multiFolded = new Set();
     this.folded = new Set();
     this.modes = {};
@@ -245,6 +277,9 @@ export default class RepoPanel extends View {
     this.overDiagram = null;
     this.pdfZoom = 1;
     this.imgZoom = 1;
+    this.imgFit = false;
+    this.imgViewportW = 0;
+    this.imgViewportH = 0;
     this.pdfSearch = null;
     this.scroll = ScrollHandle.new();
     this.loading = false;
@@ -254,7 +289,14 @@ export default class RepoPanel extends View {
     if (this.tab === "base") this.loadRefs(cx);
     else if (this.tab === "diagram") this.loadDiagram(cx);
     else if (this.tab === "context") {
-      this.ctxMenu = { fullPath: props()?.fullPath ?? "", relPath: props()?.relPath ?? "", base: props()?.base ?? "", isDir: Boolean(props()?.isDir), focus: cx.focus_handle() };
+      this.ctxMenu = {
+        fullPath: props()?.fullPath ?? "",
+        relPath: props()?.relPath ?? "",
+        base: props()?.base ?? "",
+        isDir: Boolean(props()?.isDir),
+        fromChanges: Boolean(props()?.fromChanges),
+        focus: cx.focus_handle(),
+      };
       this.ctxMenu.focus.focus();
     } else if (this.tab === "new-file" || this.tab === "new-folder") {
       const placeholder = this.tab === "new-file" ? "filename.md" : "folder-name";
@@ -320,6 +362,7 @@ export default class RepoPanel extends View {
       diffRef: payload.diffRef ?? null,
       untracked: Boolean(payload.untracked),
       dirty: payload.dirty,
+      commitHash: payload.commitHash ?? null,
     };
     this.context = {
       cwd: payload.base,
@@ -490,6 +533,10 @@ export default class RepoPanel extends View {
             this.multiRepos = [];
             await this.readChanges(this.root, context);
             if (!this.current(context)) return;
+            if (this.graph?.open && (this.graph.repoRoot !== this.root || !this.graph.commits.length)) {
+              this.graph.repoRoot = this.root;
+              this.loadGraph(cx, false);
+            }
           }
         } else {
           this.marks = new Map();
@@ -498,6 +545,13 @@ export default class RepoPanel extends View {
             const repos = await this.scanChildRepos(context);
             if (!this.current(context)) return;
             this.multiRepos = repos;
+            if (this.graph?.open) {
+              const chosen = this.activeGraphRepo();
+              if (chosen && (this.graph.repoRoot !== chosen || !this.graph.commits.length)) {
+                this.graph.repoRoot = chosen;
+                this.loadGraph(cx, false);
+              }
+            }
           }
         }
         if (this.tab === "files") {
@@ -612,7 +666,9 @@ export default class RepoPanel extends View {
     const on = context?.on;
     cx.spawn(async (cx) => {
       try {
-        if (this.preview.mode === "preview") await this.loadPreview(path, base, on, context, cx);
+        if (this.preview.mode === "commit") await this.loadCommitDetail(path, base, context);
+        else if (this.preview.mode === "commit-diff") await this.loadCommitFileDiff(path, this.previewSource?.commitHash, base, context);
+        else if (this.preview.mode === "preview") await this.loadPreview(path, base, on, context, cx);
         else if (this.preview.mode === "edit") await this.loadEdit(path, base, on, context);
         else await this.loadDiff(path, base, context);
       } catch (e) {
@@ -727,6 +783,7 @@ export default class RepoPanel extends View {
     }
     if (this.preview?.path !== path || !this.current(context)) return;
     this.imgZoom = 1;
+    this.imgFit = false;
     this.preview.img = { src: `${IMAGE_CACHE_DIR}/${key}.${ext}`, bytes, w, h, ext };
   }
 
@@ -998,9 +1055,9 @@ export default class RepoPanel extends View {
   async scanChildRepos(context) {
     // Generic pruned scan: works for any workspace layout and stays fast on large trees.
     const script = [
-      'find "$1" -maxdepth 4',
+      'find "$1" -maxdepth 5',
       '\\( -name node_modules -o -name .scratch -o -name vendor -o -name .next -o -name dist -o -name .venv \\) -prune',
-      '-o -name .git -print 2>/dev/null | sort',
+      '-o -name .git -print -prune 2>/dev/null | sort',
     ].join(" ");
     const found = await exec("sh", ["-c", script, "scan", context.cwd], { on: context.on }).catch(() => null);
     if (!found || found.code !== 0) return [];
@@ -1010,6 +1067,7 @@ export default class RepoPanel extends View {
       .filter(Boolean)
       .map((gitPath) => gitPath.replace(/\/\.git\/?$/, ""));
     const results = [];
+    const allRepos = [];
     const BATCH = 6;
     for (let i = 0; i < roots.length; i += BATCH) {
       if (!this.current(context)) return results;
@@ -1020,21 +1078,333 @@ export default class RepoPanel extends View {
             exec("git", [...READ, "status", "--porcelain=v1", "-z", "--untracked-files=normal"], { cwd: root, on: context.on }).catch(() => null),
             exec("git", [...READ, "rev-parse", "--abbrev-ref", "HEAD"], { cwd: root, on: context.on }).catch(() => null),
           ]);
-          if (!statusRes || statusRes.code !== 0) return null;
-          const entries = parsePorcelain(statusRes.stdout);
-          if (!entries.length) return null;
-          const files = entries.map((e) => ({
-            path: e.path,
-            status: e.untracked ? "?" : (e.mark || "M"),
-          }));
           const rel = root.startsWith(`${context.cwd}/`) ? root.slice(context.cwd.length + 1) : root;
           const branch = branchRes?.code === 0 ? branchRes.stdout.trim() : "HEAD";
+          allRepos.push({ root, rel, name: baseName(root), branch });
+          if (!statusRes || statusRes.code !== 0) return null;
+          const entries = parsePorcelain(statusRes.stdout);
+          if (!entries.size) return null;
+          const files = [...entries.entries()].map(([path, xy]) => ({
+            path,
+            status: xy === "??" ? "?" : markOf(xy),
+            staged: xy !== "??" && xy[0] !== " " && xy[0] !== "!",
+          }));
           return { root, rel, name: baseName(root), branch, files };
         }),
       );
-      for (const item of scanned) if (item) results.push(item);
+      for (const item of scanned) {
+        if (!item) continue;
+        if (!this.repoCommits.has(item.root)) {
+          this.repoCommits.set(item.root, {
+            input: InputState.new({ placeholder: `Message (⌘Enter to commit on "${item.branch}")` }),
+            busy: false,
+            error: null,
+            menuOpen: false,
+          });
+        }
+        results.push(item);
+      }
     }
+    allRepos.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+    this.graphRepos = allRepos;
     return results;
+  }
+
+  activeGraphRepo() {
+    if (this.root) return this.root;
+    if (this.graph?.repoRoot) return this.graph.repoRoot;
+    return this.multiRepos?.[0]?.root ?? this.graphRepos?.[0]?.root ?? null;
+  }
+
+  loadGraph(cx, resetLimit = false) {
+    const repoRoot = this.activeGraphRepo();
+    const g = this.graph;
+    if (!g || !repoRoot) return;
+    if (resetLimit) g.limit = DEFAULT_GRAPH_LIMIT;
+    g.repoRoot = repoRoot;
+    g.loading = true;
+    g.error = null;
+    const context = this.context;
+    const on = context?.on ?? null;
+    const limit = g.limit;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(
+          "git",
+          ["-C", repoRoot, ...READ, "log", "--all", "--topo-order", "--decorate=short", "-n", String(limit + 1), `--format=${GRAPH_LOG_FORMAT}`],
+          { on },
+        ).catch((e) => ({ code: 1, stderr: String(e) }));
+        if (this.graph.repoRoot !== repoRoot) return;
+        if (!res || res.code !== 0) {
+          this.graph.error = String(res?.stderr || "Unable to read git log").trim();
+          this.graph.commits = [];
+          this.graph.hasMore = false;
+        } else {
+          const parsed = parseGraphLog(res.stdout);
+          this.graph.hasMore = parsed.commits.length > limit;
+          this.graph.commits = parsed.commits.slice(0, limit);
+          this.graph.maxLanes = parsed.maxLanes;
+        }
+      } finally {
+        if (this.graph.repoRoot === repoRoot) this.graph.loading = false;
+        cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  runGraphGitOp(op, cx) {
+    const repoRoot = this.activeGraphRepo();
+    if (!repoRoot || this.graph.busyOp) return;
+    const args = op === "fetch"
+      ? ["-C", repoRoot, "fetch", "--all", "--prune"]
+      : op === "pull"
+        ? ["-C", repoRoot, "pull", "--ff-only"]
+        : ["-C", repoRoot, "push"];
+    const label = op === "fetch" ? "Fetch" : op === "pull" ? "Pull" : "Push";
+    this.graph.busyOp = op;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec("git", args, { on: this.context?.on ?? null, timeout: 60000 }).catch((e) => ({ code: 1, stderr: String(e) }));
+        if (res?.code === 0) {
+          const msg = String(res.stdout || res.stderr || "Done").trim().split("\n").pop() || "Done";
+          notify({ title: `${label} OK (${baseName(repoRoot)})`, body: msg.slice(0, 140), level: "success", timeout: 2600 });
+          this.loadGraph(cx, false);
+          this.refresh(cx, true);
+        } else {
+          const err = String(res?.stderr || res?.stdout || `exit ${res?.code}`).trim();
+          notify({ title: `${label} failed (${baseName(repoRoot)})`, body: err.slice(0, 220), level: "error", timeout: 4500 });
+        }
+      } finally {
+        this.graph.busyOp = null;
+        cx.notify();
+      }
+    });
+  }
+
+  openPreviewPayload(payload, cx) {
+    setShared(PREVIEW_KEY, payload);
+    const activeTab = (spaces().find((s) => s.active)?.tabs ?? []).find((tab) => tab.active)?.id;
+    const activePane = activeTab ? panes().find((p) => p.tab === activeTab && p.focused)?.pane : null;
+    const existing = activeTab ? panes().find((p) => p.tab === activeTab && p.mod === "multi-repo-explorer") : null;
+    if (existing) {
+      setShared(PREVIEW_KEY, payload);
+    } else {
+      run("pane.split", {
+        direction: "right",
+        mod: "multi-repo-explorer",
+        props: { panel: "preview", ...payload },
+      });
+      if (activeTab) {
+        cx.timer.after(80, () => {
+          const created = panes().find((p) => p.tab === activeTab && p.mod === "multi-repo-explorer");
+          if (created) {
+            if (activePane) run("pane.swap", { pane: created.pane, target: activePane });
+            else run("pane.swap", { pane: created.pane, direction: "left" });
+          }
+        });
+      }
+    }
+    cx.notify();
+  }
+
+  openCommit(commit, cx) {
+    const repoRoot = this.activeGraphRepo();
+    if (!repoRoot || !commit?.hash) return;
+    this.graph.selectedHash = commit.hash;
+    this.openPreviewPayload({
+      path: commit.hash,
+      base: repoRoot,
+      on: this.context?.on ?? null,
+      mode: "commit",
+      sourceTab: "changes",
+      commitHash: commit.hash,
+      seq: Date.now(),
+    }, cx);
+  }
+
+  async loadCommitDetail(hash, base, context) {
+    const on = context?.on ?? null;
+    const [showRes, remoteRes] = await Promise.all([
+      exec("git", ["-C", base, ...READ, "show", "--numstat", `--format=${COMMIT_DETAIL_FORMAT}`, hash], { on }).catch(() => null),
+      exec("git", ["-C", base, ...READ, "remote", "get-url", "origin"], { on }).catch(() => null),
+    ]);
+    if (this.preview?.path !== hash || !this.current(context)) return;
+    if (!showRes || showRes.code !== 0) {
+      this.preview.note = String(showRes?.stderr || "Unable to load commit details.").trim();
+      return;
+    }
+    const detail = parseCommitDetail(showRes.stdout);
+    if (!detail) {
+      this.preview.note = "Unable to parse commit details.";
+      return;
+    }
+    this.preview.commit = detail;
+    this.preview.remoteUrl = remoteRes?.code === 0 ? remoteRes.stdout.trim() : "";
+  }
+
+  async loadCommitFileDiff(filePath, hash, base, context) {
+    if (!hash) {
+      this.preview.note = "Missing commit hash.";
+      return;
+    }
+    const r = await exec(
+      "git",
+      ["-C", base, ...READ, "show", "--no-ext-diff", "--no-textconv", "--no-color", "--pretty=format:", hash, "--", filePath],
+      { on: context?.on ?? null },
+    ).catch((e) => ({ code: 1, stderr: String(e) }));
+    if (this.preview?.path !== filePath || !this.current(context)) return;
+    if (!r || r.code !== 0) {
+      this.preview.note = String(r?.stderr || "Unable to load commit diff.").trim();
+      return;
+    }
+    const all = r.stdout.replace(/\n$/, "").split("\n");
+    const first = all.findIndex((line) => line.startsWith("@@"));
+    const lines = first < 0 ? ["No text diff"] : all.slice(first);
+    const rows = diffRows(
+      lines.slice(0, DIFF_LINES).map((line) => (line.length > DIFF_WIDTH ? `${line.slice(0, DIFF_WIDTH)}… (line truncated)` : line)),
+    );
+    this.preview.rows = rows;
+    this.preview.longest = Math.max(0, ...rows.map((row) => displayColumns(row.text)));
+    this.preview.gutter = Math.max(4, String(Math.max(0, ...rows.map((row) => row.number ?? 0))).length);
+  }
+
+  stageFile(repoRoot, filePath, currentlyStaged, cx) {
+    if (!repoRoot || !filePath) return;
+    const args = currentlyStaged
+      ? ["-C", repoRoot, "restore", "--staged", "--", filePath]
+      : ["-C", repoRoot, "add", "--", filePath];
+    cx.spawn(async (cx) => {
+      const res = await exec("git", args, { on: this.context?.on ?? null }).catch((e) => ({ code: 1, stderr: String(e) }));
+      if (res?.code !== 0) {
+        notify({ title: "Stage failed", body: String(res?.stderr || res?.stdout || "git error").trim().slice(0, 180), level: "error" });
+        return;
+      }
+      const st = this.repoCommits.get(repoRoot);
+      if (st) st.error = null;
+      this.refresh(cx, true);
+    });
+  }
+
+  stageAll(repoRoot, cx) {
+    const st = this.repoCommits.get(repoRoot);
+    if (!repoRoot || st?.busy) return;
+    if (st) st.menuOpen = false;
+    cx.spawn(async (cx) => {
+      const res = await exec("git", ["-C", repoRoot, "add", "-A"], { on: this.context?.on ?? null }).catch((e) => ({ code: 1, stderr: String(e) }));
+      if (res?.code !== 0) {
+        notify({ title: "Stage All failed", body: String(res?.stderr || res?.stdout || "git error").trim().slice(0, 180), level: "error" });
+        return;
+      }
+      if (st) st.error = null;
+      this.refresh(cx, true);
+    });
+  }
+
+  unstageAll(repoRoot, cx) {
+    const st = this.repoCommits.get(repoRoot);
+    if (!repoRoot || st?.busy) return;
+    if (st) st.menuOpen = false;
+    cx.spawn(async (cx) => {
+      const res = await exec("git", ["-C", repoRoot, "restore", "--staged", "."], { on: this.context?.on ?? null }).catch((e) => ({ code: 1, stderr: String(e) }));
+      if (res?.code !== 0) {
+        notify({ title: "Unstage failed", body: String(res?.stderr || res?.stdout || "git error").trim().slice(0, 180), level: "error" });
+        return;
+      }
+      if (st) st.error = null;
+      this.refresh(cx, true);
+    });
+  }
+
+  commitRepo(repoRoot, cx) {
+    const st = this.repoCommits.get(repoRoot);
+    if (!repoRoot || !st || st.busy) return;
+    const msg = String(st.input?.value?.() ?? "").trim();
+    if (!msg) {
+      st.error = "Enter a commit message.";
+      cx.notify();
+      return;
+    }
+    const repoObj = (this.multiRepos ?? []).find((r) => r.root === repoRoot);
+    const stagedCount = repoObj ? repoObj.files.filter((f) => f.staged).length : 0;
+    if (!this.root && stagedCount === 0) {
+      st.error = "No staged files. Click + or ⌄ Stage All first.";
+      cx.notify();
+      return;
+    }
+    st.busy = true;
+    st.error = null;
+    st.menuOpen = false;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec("git", ["-C", repoRoot, "commit", "-m", msg], { on: this.context?.on ?? null }).catch((e) => ({ code: 1, stderr: String(e) }));
+        if (res?.code === 0) {
+          st.input?.set_value?.("");
+          notify({ title: `Committed (${baseName(repoRoot)})`, body: msg.slice(0, 120), level: "success", timeout: 2600 });
+          this.refresh(cx, true);
+          if (this.graph?.open) {
+            this.graph.repoRoot = repoRoot;
+            this.loadGraph(cx, true);
+          }
+        } else {
+          const err = String(res?.stderr || res?.stdout || `exit ${res?.code}`).trim();
+          st.error = err.split("\n")[0] || "Commit failed";
+          notify({ title: `Commit failed (${baseName(repoRoot)})`, body: err.slice(0, 220), level: "error", timeout: 4500 });
+        }
+      } finally {
+        st.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  renderGraph(t) {
+    const repoRoot = this.activeGraphRepo();
+    const repos = this.root
+      ? [{ root: this.root, rel: baseName(this.root), name: baseName(this.root), branch: this.changes.label ?? "" }]
+      : (this.graphRepos?.length ? this.graphRepos : (this.multiRepos ?? []));
+    const repoObj = repos.find((r) => r.root === repoRoot) ?? null;
+    const repoName = repoObj?.name ?? (repoRoot ? baseName(repoRoot) : "");
+    return graphSection(
+      {
+        ...this.graph,
+        repoRoot,
+        repoName,
+        repos,
+      },
+      t,
+      {
+        onToggle: (cx) => {
+          this.graph.open = !this.graph.open;
+          if (this.graph.open && !this.graph.commits.length) this.loadGraph(cx, false);
+          else cx.notify();
+        },
+        onTogglePicker: (cx) => {
+          this.graph.pickerOpen = !this.graph.pickerOpen;
+          cx.notify();
+        },
+        onSelectRepo: (root, cx) => {
+          this.graph.pickerOpen = false;
+          this.graph.repoRoot = root;
+          this.graph.selectedHash = null;
+          this.loadGraph(cx, true);
+        },
+        onSelectCommit: (commit, cx) => this.openCommit(commit, cx),
+        onLoadMore: (cx) => {
+          this.graph.limit += DEFAULT_GRAPH_LIMIT;
+          this.loadGraph(cx, false);
+        },
+        onRefresh: (cx) => this.loadGraph(cx, false),
+        onGitOp: (op, cx) => this.runGraphGitOp(op, cx),
+        onResizeStart: (e, cx) => {
+          this.graph.resizing = true;
+          this.graphResize = { active: true, startY: e.position?.y ?? 0, startH: this.graph.height ?? 280 };
+          cx.notify();
+        },
+      },
+    );
   }
 
   openRepoFile(repo, file, cx) {
@@ -1579,22 +1949,33 @@ export default class RepoPanel extends View {
     if (id) closeOverlay(id);
   }
 
-  openFileContextMenu(path, isDir = false) {
+  openFileContextMenu(path, isDir = false, opts = {}) {
     const base = this.context?.cwd;
     if (!base) return;
+    const fromChanges = Boolean(opts.fromChanges);
     const fullPath = path ? `${base}/${path}` : base;
     const hasClip = Boolean(shared(CLIPBOARD_KEY)?.fullPath);
     const isRoot = !path;
-    const rowsCount = (isDir ? 2 : 0) + (hasClip ? 1 : 0) + (isRoot ? 2 : 6);
-    const sepCount = isRoot ? 1 : (isDir ? 1 : 0) + 2;
+    const rowsCount = fromChanges ? 4 : (isDir ? 2 : 0) + (hasClip ? 1 : 0) + (isRoot ? 2 : 6);
+    const sepCount = fromChanges ? 1 : isRoot ? 1 : (isDir ? 1 : 0) + 2;
     const height = Math.max(42, rowsCount * 31 + sepCount * 9 + 14);
     openOverlay({
       mod: "multi-repo-explorer",
       kind: "popup",
       width: 210,
       height,
-      props: { panel: "context", fullPath, relPath: path, base, isDir },
+      props: { panel: "context", fullPath, relPath: path, base, isDir, fromChanges },
     });
+  }
+
+  revealInFiles(relPath, isDir = false) {
+    const id = props()?.overlay;
+    if (id) closeOverlay(id);
+    const clean = String(relPath ?? "").replace(/^\/+|\/+$/g, "");
+    if (!clean) return;
+    setShared(EXPAND_FOLDER_KEY, { path: clean, isDir: Boolean(isDir), select: true, reveal: true, seq: Date.now() });
+    run("layout.select", { stack: "panel-body", child: "files" });
+    run("layout.show", { id: "panel" });
   }
 
   copyItem(fullPath, relPath, isDir) {
@@ -2352,7 +2733,7 @@ export default class RepoPanel extends View {
   }
 
   fileContextMenu(t) {
-    const { fullPath, relPath, base, isDir, focus } = this.ctxMenu ?? {};
+    const { fullPath, relPath, base, isDir, fromChanges, focus } = this.ctxMenu ?? {};
     const isRoot = !relPath;
     const clip = shared(CLIPBOARD_KEY);
     const hasClip = Boolean(clip?.fullPath);
@@ -2387,20 +2768,28 @@ export default class RepoPanel extends View {
           close();
         }
       })
-      .when(Boolean(isDir), (el) =>
+      .when(Boolean(fromChanges), (el) =>
+        el
+          .child(item("bfp-ctx-show-files", "Show in Files", () => this.revealInFiles(relPath, isDir)))
+          .child(div().mx(7).my(4).h(1).bg(t.border))
+          .child(item("bfp-ctx-copy-path", "Copy Path", () => this.copyToClipboard(fullPath, "Copied Path")))
+          .child(item("bfp-ctx-copy-rel", "Copy Relative Path", () => this.copyToClipboard(relPath, "Copied Relative Path")))
+          .child(item("bfp-ctx-reveal", "Open in Finder", () => this.revealInFinder(fullPath))),
+      )
+      .when(!fromChanges && Boolean(isDir), (el) =>
         el
           .child(item("bfp-ctx-new-file", "New File", () => this.openCreateDialog("new-file", fullPath, relPath, base)))
           .child(item("bfp-ctx-new-folder", "New Folder", () => this.openCreateDialog("new-folder", fullPath, relPath, base))),
       )
-      .when(Boolean(isDir), (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
-      .when(!isRoot, (el) => el.child(item("bfp-ctx-copy", "Copy", () => this.copyItem(fullPath, relPath, isDir))))
-      .when(hasClip, (el) => el.child(item("bfp-ctx-paste", "Paste", (_e, cx) => this.pasteItem(fullPath, relPath, isDir, cx))))
-      .when(isRoot, (el) =>
+      .when(!fromChanges && Boolean(isDir), (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+      .when(!fromChanges && !isRoot, (el) => el.child(item("bfp-ctx-copy", "Copy", () => this.copyItem(fullPath, relPath, isDir))))
+      .when(!fromChanges && hasClip, (el) => el.child(item("bfp-ctx-paste", "Paste", (_e, cx) => this.pasteItem(fullPath, relPath, isDir, cx))))
+      .when(!fromChanges && isRoot, (el) =>
         el
           .child(item("bfp-ctx-copy-path", "Copy Path", () => this.copyToClipboard(fullPath, "Copied Path")))
           .child(item("bfp-ctx-reveal", "Open in Finder", () => this.revealInFinder(fullPath))),
       )
-      .when(!isRoot, (el) =>
+      .when(!fromChanges && !isRoot, (el) =>
         el
           .child(div().mx(7).my(4).h(1).bg(t.border))
           .child(item("bfp-ctx-copy-path", "Copy Path", () => this.copyToClipboard(fullPath, "Copied Path")))
@@ -2548,6 +2937,14 @@ export default class RepoPanel extends View {
   }
 
   filesTree(t) {
+    if (this.pendingRevealPath) {
+      const items = this.visibleTreeItems("", []);
+      const idx = items.findIndex((it) => it.path === this.pendingRevealPath);
+      if (idx >= 0) {
+        this.pendingRevealPath = null;
+        this.scroll.scroll_to_item(idx);
+      }
+    }
     const empty = !this.entries.get("")?.length;
     return v_flex()
       .id("multi-repo-explorer-tree")
@@ -2615,6 +3012,13 @@ export default class RepoPanel extends View {
       .when(this.opened === n.path, (el) => el.bg(t.selected))
       .hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => (n.dir ? this.fold(n.path, cx) : this.openFile(n.path, n.status === "D" ? "diff" : null, cx)))
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        const cwd = this.context?.cwd ?? "";
+        const full = this.root ? `${this.root}/${n.path}` : "";
+        const rel = cwd && full.startsWith(`${cwd}/`) ? full.slice(cwd.length + 1) : n.path;
+        this.openFileContextMenu(rel.replace(/\/+$/, ""), Boolean(n.dir), { fromChanges: Boolean(cwd && full.startsWith(`${cwd}/`)) });
+      })
       .when(n.dir, (el) => el.child(icon(this.folded.has(n.path) ? "chevron-right" : "chevron-down", 12, t.dim)))
       .when(!n.dir, (el) => el.child(div().w(12).text_size(11).flex_none().text_color(statusColor(n.status, t)).child(n.status === "?" ? "A" : n.status)))
       .child(icon(n.dir ? "folder" : "file", 14, t.muted))
@@ -2666,18 +3070,74 @@ export default class RepoPanel extends View {
           .cursor_pointer()
           .hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => {
+            if (this.graph && this.graph.repoRoot !== repo.root) {
+              this.graph.repoRoot = repo.root;
+              if (this.graph.open) this.loadGraph(cx, true);
+            }
             if (this.multiFolded.has(repo.root)) this.multiFolded.delete(repo.root);
             else this.multiFolded.add(repo.root);
             cx.notify();
           })
+          .on_mouse_down("right", (_e, cx) => {
+            cx.stop_propagation();
+            this.openFileContextMenu(repo.rel, true, { fromChanges: true });
+          })
           .child(icon(folded ? "chevron-right" : "chevron-down", 12, t.dim))
           .child(div().flex_1().min_w(0).truncate().font_medium().text_size(12.5).text_color(t.foreground).child(repo.name))
           .child(div().flex_none().max_w(90).truncate().text_size(11).text_color(t.dim).child(repo.branch))
-          .child(div().flex_none().text_size(11).text_color(t.muted).child(String(repo.files.length))),
+          .child(div().flex_none().text_size(11).text_color(t.muted).child(String(repo.files.length)))
+          .child(
+            div()
+              .id(`bfp-repo-open-${repo.rel}`)
+              .size(20)
+              .flex_none()
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(4)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.selected))
+              .tooltip("Show in Files")
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.revealInFiles(repo.rel, true);
+              })
+              .child(icon("folder", 12, t.dim)),
+          ),
       );
       if (!folded) {
+        const st = this.repoCommits.get(repo.root);
+        if (st) {
+          const stagedCount = repo.files.filter((f) => f.staged).length;
+          items.push(
+            repoCommitBox(
+              repo,
+              {
+                inputState: st.input,
+                message: st.input?.value?.() ?? "",
+                stagedCount,
+                totalCount: repo.files.length,
+                busy: Boolean(st.busy),
+                error: st.error,
+                menuOpen: Boolean(st.menuOpen),
+              },
+              t,
+              {
+                onCommit: (cx) => this.commitRepo(repo.root, cx),
+                onStageAll: (cx) => this.stageAll(repo.root, cx),
+                onUnstageAll: (cx) => this.unstageAll(repo.root, cx),
+                onToggleMenu: (cx) => {
+                  st.menuOpen = !st.menuOpen;
+                  cx.notify();
+                },
+              },
+            ),
+          );
+        }
         for (const file of repo.files) {
           const full = `${repo.root}/${file.path}`;
+          const isDir = file.path.endsWith("/");
+          const cleanFile = file.path.replace(/\/+$/, "");
           const letter = file.status === "?" || file.status === "U" ? "U" : file.status;
           items.push(
             h_flex()
@@ -2693,10 +3153,36 @@ export default class RepoPanel extends View {
               .when(this.opened === full, (el) => el.bg(t.selected))
               .hover((s) => s.bg(t.hover))
               .tooltip(file.path)
-              .on_click((_e, cx) => this.openRepoFile(repo, file, cx))
+              .on_click((_e, cx) => (isDir ? this.revealInFiles(`${repo.rel}/${cleanFile}`, true) : this.openRepoFile(repo, file, cx)))
+              .on_mouse_down("right", (_e, cx) => {
+                cx.stop_propagation();
+                this.openFileContextMenu(`${repo.rel}/${cleanFile}`, isDir, { fromChanges: true });
+              })
               .child(div().w(12).flex_none().text_size(11).text_color(statusColor(letter, t)).child(letter))
-              .child(icon("file", 13, t.muted))
-              .child(div().flex_1().min_w(0).truncate().text_size(12.5).child(middleTruncate(baseName(file.path), 26))),
+              .child(icon(isDir ? "folder" : "file", 13, t.muted))
+              .child(div().flex_1().min_w(0).truncate().text_size(12.5).child(middleTruncate(baseName(file.path), 24)))
+              .child(
+                div()
+                  .id(`bfp-stage-${full}`)
+                  .size(18)
+                  .flex_none()
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .rounded(4)
+                  .text_size(11.5)
+                  .font_semibold()
+                  .text_color(file.staged ? t.ansi2 : t.dim)
+                  .when(file.staged, (el) => el.bg(withAlpha(t.ansi2, "20")))
+                  .hover((s) => s.bg(t.selected).text_color(t.foreground))
+                  .tooltip(file.staged ? "Staged — click to unstage" : "Click to stage")
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    if (this.graph) this.graph.repoRoot = repo.root;
+                    this.stageFile(repo.root, cleanFile, Boolean(file.staged), cx);
+                  })
+                  .child(file.staged ? "✓" : "+"),
+              ),
           );
         }
       }
@@ -2808,25 +3294,53 @@ export default class RepoPanel extends View {
           .child(div().text_size(11).text_color(t.ansi1).child(`−${del}`)),
       )
       .when(multi, (el) => el.child(div().flex_1().min_w(0).truncate().text_right().text_size(11).text_color(t.dim).child(`${(this.multiRepos ?? []).length} repos`)))
-      .when(changes, (el) =>
-        el.child(
-          div()
-            .id("multi-repo-explorer-refresh")
-            .size(22)
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(5)
-            .text_size(13)
-            .text_color(t.muted)
-            .cursor_pointer()
-            .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("Refresh changes")
-            .on_click((_e, cx) => this.refresh(cx, true))
-            .child("↻"),
-        ),
-      )
+      .when(changes, (el) => {
+        const repos = this.multiRepos ?? [];
+        const allCollapsed = multi
+          ? repos.length > 0 && repos.every((r) => this.multiFolded.has(r.root))
+          : false;
+        return el
+          .when(multi && repos.length > 0, (rEl) =>
+            rEl.child(
+              div()
+                .id("multi-repo-explorer-collapse-repos")
+                .size(22)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(5)
+                .text_size(12.5)
+                .text_color(t.muted)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip(allCollapsed ? "Expand all repositories" : "Collapse all repositories")
+                .on_click((_e, cx) => {
+                  if (allCollapsed) this.multiFolded.clear();
+                  else for (const r of repos) this.multiFolded.add(r.root);
+                  cx.notify();
+                })
+                .child(icon(allCollapsed ? "expand-all" : "collapse-all", 14, t.muted)),
+            ),
+          )
+          .child(
+            div()
+              .id("multi-repo-explorer-refresh")
+              .size(22)
+              .flex_none()
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(5)
+              .text_size(13)
+              .text_color(t.muted)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip("Refresh changes")
+              .on_click((_e, cx) => this.refresh(cx, true))
+              .child("↻"),
+          );
+      })
       .when(!changes, (el) =>
         el
           .child(
@@ -2867,7 +3381,7 @@ export default class RepoPanel extends View {
                 }
                 cx.notify();
               })
-              .child(svg("mods/workspace-chrome/minus.svg").size(12)),
+              .child(icon("collapse-all", 14, t.muted)),
           ),
       )
       .when(Boolean(this.error), (el) => el.child(div().text_size(11).text_color(t.ansi1).tooltip(String(this.error)).child("!")));
@@ -2930,9 +3444,49 @@ export default class RepoPanel extends View {
             .child("←"),
         ),
       )
-      .child(seg("preview", "Preview"))
-      .when(!isOfficeOrPdf(p.path), (el) => el.child(seg("edit", "Edit")))
-      .child(seg("diff", "Diff"))
+      .when(p.mode === "commit", (el) =>
+        el.child(div().h(22).px(8).flex().items_center().rounded(6).bg(t.selected).text_size(11.5).text_color(t.foreground).child("Commit")),
+      )
+      .when(p.mode === "commit-diff", (el) =>
+        el
+          .child(
+            div()
+              .id("bfp-back-commit")
+              .h(22)
+              .px(8)
+              .flex()
+              .items_center()
+              .rounded(6)
+              .bg(t.raised)
+              .border_1()
+              .border_color(t.border)
+              .text_size(11.5)
+              .text_color(t.muted)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => {
+                const hash = this.previewSource?.commitHash;
+                if (!hash) return;
+                this.openPreviewPayload({
+                  path: hash,
+                  base: this.context?.cwd,
+                  on: this.context?.on ?? null,
+                  mode: "commit",
+                  sourceTab: "changes",
+                  commitHash: hash,
+                  seq: Date.now(),
+                }, cx);
+              })
+              .child("← Commit"),
+          )
+          .child(div().h(22).px(8).flex().items_center().rounded(6).bg(t.selected).text_size(11.5).text_color(t.foreground).child("Diff")),
+      )
+      .when(p.mode !== "commit" && p.mode !== "commit-diff", (el) =>
+        el
+          .child(seg("preview", "Preview"))
+          .when(!isOfficeOrPdf(p.path), (s) => s.child(seg("edit", "Edit")))
+          .child(seg("diff", "Diff")),
+      )
       .when(p.mode === "edit" && Boolean(p.state), (el) =>
         el.child(
           div()
@@ -2996,12 +3550,63 @@ export default class RepoPanel extends View {
     const p = this.preview;
     const font = settings();
     if (p.note) return div().flex_1().min_h(0).p(12).text_size(12).text_color(t.dim).child(p.note);
+    if (p.mode === "commit") {
+      if (!p.commit) return div().flex_1().min_h(0).p(14).text_size(12).text_color(t.dim).child("Loading commit…");
+      return commitDetailView(p.commit, t, {
+        remoteUrl: p.remoteUrl,
+        onCopyHash: (hash) => {
+          exec("sh", ["-c", 'printf %s "$1" | pbcopy', "copy", hash]).catch(() => {});
+          notify({ title: "Copied", body: hash.slice(0, 12), level: "info", timeout: 1500 });
+        },
+        onOpenUrl: (url) => {
+          exec("open", [url]).catch(() => {});
+        },
+        onOpenFile: (filePath, cx) => {
+          this.openPreviewPayload({
+            path: filePath,
+            base: this.context?.cwd,
+            on: this.context?.on ?? null,
+            mode: "commit-diff",
+            sourceTab: "changes",
+            commitHash: p.commit.hash,
+            seq: Date.now(),
+          }, cx);
+        },
+      });
+    }
     if (p.mode === "preview") {
       if (p.img) {
-        return imagePreview(p.img, t, this.imgZoom ?? 1, (next, cx) => {
-          this.imgZoom = next;
-          cx.notify();
-        });
+        return imagePreview(
+          p.img,
+          t,
+          this.imgZoom ?? 1,
+          (next, cx) => {
+            this.imgFit = false;
+            this.imgZoom = next;
+            cx.notify();
+          },
+          {
+            fit: Boolean(this.imgFit),
+            viewportW: this.imgViewportW ?? 0,
+            viewportH: this.imgViewportH ?? 0,
+            onFit: (nextFit, cx) => {
+              this.imgFit = Boolean(nextFit);
+              if (this.imgFit && p.img.w && this.imgViewportW > 40) {
+                this.imgZoom = Math.max(0.05, Math.min(3.0, (this.imgViewportW - 40) / p.img.w));
+              }
+              cx.notify();
+            },
+            onResize: (sz, cx) => {
+              const nw = sz?.width ?? 0;
+              const nh = sz?.height ?? 0;
+              if (Math.abs(nw - (this.imgViewportW ?? 0)) > 1 || Math.abs(nh - (this.imgViewportH ?? 0)) > 1) {
+                this.imgViewportW = nw;
+                this.imgViewportH = nh;
+                cx.notify();
+              }
+            },
+          },
+        );
       }
       if (p.pdf) {
         const search = this.ensurePdfSearch();
@@ -3169,7 +3774,39 @@ export default class RepoPanel extends View {
       const exp = shared(EXPAND_FOLDER_KEY);
       if (exp?.seq && exp.seq !== this.lastExpandSeq && exp.path) {
         this.lastExpandSeq = exp.seq;
-        this.folders.add(exp.path);
+        const clean = String(exp.path).replace(/^\/+|\/+$/g, "");
+        if (clean) {
+          if (exp.reveal) {
+            const parts = clean.split("/");
+            const folderLimit = exp.isDir ? parts.length : parts.length - 1;
+            const toLoad = [""];
+            for (let i = 1; i <= folderLimit; i += 1) {
+              const f = parts.slice(0, i).join("/");
+              this.folders.add(f);
+              toLoad.push(f);
+            }
+            if (exp.select) {
+              this.selectedPath = clean;
+              this.selectedIsDir = Boolean(exp.isDir);
+            }
+            this.pendingRevealPath = clean;
+            if (this.tab === "files") {
+              const context = this.context;
+              if (context?.cwd) {
+                cx.spawn(async (cx) => {
+                  for (const f of toLoad) {
+                    if (!this.current(context)) return;
+                    if (!this.entries.has(f)) await this.loadFolder(f, context);
+                  }
+                  if (this.current(context)) cx.notify();
+                });
+              }
+              cx.timer.after(40, () => this.treeFocus?.focus());
+            }
+          } else {
+            this.folders.add(clean);
+          }
+        }
       }
       const tr = shared(TREE_REFRESH_KEY) ?? 0;
       if (tr !== this.lastTreeRefresh) {
@@ -3202,11 +3839,37 @@ export default class RepoPanel extends View {
       }
     }
     const body = this.tab === "changes"
-      ? [this.panelHeader(t), this.changesTree(t)]
+      ? [this.panelHeader(t), this.changesTree(t), this.renderGraph(t)]
       : [this.panelHeader(t), this.filesTree(t)];
     return v_flex()
       .id(`multi-repo-explorer-${this.tab}`)
       .relative()
+      .when(this.tab === "changes", (el) =>
+        el
+          .on_window_mouse_move((e, cx) => {
+            if (!this.graphResize?.active) return;
+            if (e.pressed_button !== "left") {
+              this.graphResize.active = false;
+              this.graph.resizing = false;
+              setShared(GRAPH_HEIGHT_KEY, Math.round(this.graph.height));
+              cx.notify();
+              return;
+            }
+            const y = e.position?.y ?? this.graphResize.startY;
+            const next = Math.max(120, Math.min(720, this.graphResize.startH + (this.graphResize.startY - y)));
+            if (Math.abs(next - this.graph.height) >= 1) {
+              this.graph.height = next;
+              cx.notify();
+            }
+          })
+          .on_window_mouse_up("left", (_e, cx) => {
+            if (!this.graphResize?.active) return;
+            this.graphResize.active = false;
+            this.graph.resizing = false;
+            setShared(GRAPH_HEIGHT_KEY, Math.round(this.graph.height));
+            cx.notify();
+          }),
+      )
       .when(this.tab === "files", (el) =>
         el
           .track_focus(this.treeFocus)
