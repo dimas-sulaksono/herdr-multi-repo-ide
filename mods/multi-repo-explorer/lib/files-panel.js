@@ -493,7 +493,7 @@ export default class RepoPanel extends View {
       this.changes = {};
       this.multiRepos = [];
       this.revealed = null;
-      this.saved.set(next, { folders: this.folders });
+      if (this.context?.key) this.saved.set(this.context.key, { folders: this.folders });
       this.context = { key: next, ...found, dirtyAt: 0 };
       this.entries = new Map();
       this.folders = new Set(saved?.folders ?? []);
@@ -557,7 +557,14 @@ export default class RepoPanel extends View {
         if (this.tab === "files") {
           for (const path of ["", ...this.folders]) {
             if (!this.current(context)) return;
-            await this.loadFolder(path, context);
+            try {
+              await this.loadFolder(path, context);
+            } catch (err) {
+              if (!path) throw err;
+              // Drop stale/deleted expanded subfolders instead of aborting the tree refresh.
+              this.folders.delete(path);
+              this.entries.delete(path);
+            }
           }
         }
         this.error = null;
