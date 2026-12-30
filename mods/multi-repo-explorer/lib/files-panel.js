@@ -26,8 +26,10 @@ import {
   closeOverlay,
   exec,
   focused,
+  home,
   nextCommand,
   notify,
+  pickFolder,
   openOverlay,
   panes,
   props,
@@ -85,6 +87,7 @@ const FORM_REQUEST_KEY = "multi-repo-explorer.formRequest";
 const EXPAND_FOLDER_KEY = "multi-repo-explorer.expandFolder";
 const CLIPBOARD_KEY = "multi-repo-explorer.clipboard";
 const GRAPH_HEIGHT_KEY = "multi-repo-explorer.graphHeight";
+const ROOT_KEY = "multi-repo-explorer.filesRoot";
 
 function middleTruncate(name, maxLen = 28) {
   const s = String(name ?? "");
@@ -412,6 +415,7 @@ export default class RepoPanel extends View {
         base: props()?.base ?? "",
         isDir: Boolean(props()?.isDir),
         fromChanges: Boolean(props()?.fromChanges),
+        fromHeader: Boolean(props()?.fromHeader),
         focus: cx.focus_handle(),
       };
       this.ctxMenu.focus.focus();
@@ -449,7 +453,16 @@ export default class RepoPanel extends View {
           for (;;) {
             const cmd = await nextCommand().catch(() => null);
             if (!cmd) break;
-            if (cmd === "focus") {
+            if (cmd === "goto" || cmd === "multi-repo-explorer.goto") {
+              run("layout.select", { stack: "panel-body", child: "files" });
+              run("layout.show", { id: "panel" });
+              this.openGoToDialog();
+              cx.notify();
+            } else if (cmd === "open-folder" || cmd === "multi-repo-explorer.open-folder") {
+              run("layout.select", { stack: "panel-body", child: "files" });
+              run("layout.show", { id: "panel" });
+              this.openFolderPicker(cx);
+            } else if (cmd === "focus") {
               cx.timer.after(25, () => {
                 this.treeFocus?.focus();
               });
@@ -462,6 +475,8 @@ export default class RepoPanel extends View {
   }
 
   location() {
+    const override = this.tab === "files" ? shared(ROOT_KEY) : null;
+    if (override?.cwd) return { cwd: override.cwd, on: null };
     return locate({ spaces: spaces(), panes: panes(), focused: focused() });
   }
 
@@ -2112,7 +2127,7 @@ export default class RepoPanel extends View {
     const fullPath = path ? `${base}/${path}` : base;
     const hasClip = Boolean(shared(CLIPBOARD_KEY)?.fullPath);
     const isRoot = !path;
-    const rowsCount = fromChanges ? 4 : (isDir ? 2 : 0) + (hasClip ? 1 : 0) + (isRoot ? 2 : 6);
+    const rowsCount = fromChanges ? 4 : (isDir ? 2 : 0) + (hasClip ? 1 : 0) + (isRoot ? 3 : 7);
     const sepCount = fromChanges ? 1 : isRoot ? 1 : (isDir ? 1 : 0) + 2;
     const height = Math.max(42, rowsCount * 31 + sepCount * 9 + 14);
     openOverlay({
@@ -2314,6 +2329,76 @@ export default class RepoPanel extends View {
     this.formInput.focus?.();
   }
 
+  filesRootOverride() {
+    const o = shared(ROOT_KEY);
+    return o?.cwd ? o : null;
+  }
+
+  setFilesRoot(path, cx) {
+    setShared(ROOT_KEY, path ? { cwd: path, seq: Date.now() } : null);
+    cx?.notify();
+  }
+
+  openFolderPicker(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const dir = await pickFolder({ prompt: "Open folder in Files" });
+        if (dir) this.setFilesRoot(dir, cx);
+      } catch (e) {
+        notify({ title: "Open Folder failed", body: String(e?.message ?? e), level: "error" });
+      }
+    });
+  }
+
+  openGoToDialog() {
+    if (this.tab !== "files") return;
+    const current = this.context?.cwd ?? "";
+    this.formInput.set_value(current);
+    this.inlineForm = { kind: "goto", fullPath: current, relPath: "", base: current, name: "", inputState: this.formInput, error: null };
+    this.formInput.focus?.();
+  }
+
+  resolveGoToPath(raw) {
+    const h = home();
+    let p = String(raw ?? "").trim();
+    if (p === "~") p = h;
+    else if (p.startsWith("~/") || p.startsWith("~\\")) p = `${h}${p.slice(1)}`;
+    else if (!/^([\\/]|[A-Za-z]:[\\/]?)/.test(p)) p = `${this.context?.cwd ?? h}/${p}`;
+    if (p.startsWith("/")) {
+      const out = [];
+      for (const s of p.split("/")) {
+        if (!s || s === ".") continue;
+        if (s === "..") out.pop();
+        else out.push(s);
+      }
+      return `/${out.join("/")}`;
+    }
+    return p.replace(/[\\/]+$/, "") || p;
+  }
+
+  submitGoTo(cx) {
+    const ctx = this.inlineForm;
+    if (!ctx) return;
+    const raw = String(ctx.inputState.value() ?? "").trim();
+    if (!raw) {
+      this.setFilesRoot(null, cx);
+      this.closeInlineForm(cx);
+      return;
+    }
+    const target = this.resolveGoToPath(raw);
+    cx.spawn(async (cx) => {
+      try {
+        await directory(target, null);
+      } catch {
+        if (this.inlineForm) this.inlineForm.error = `Folder not found: ${target}`;
+        cx.notify();
+        return;
+      }
+      this.setFilesRoot(target, cx);
+      this.closeInlineForm(cx);
+    });
+  }
+
   closeInlineForm(cx) {
     this.inlineForm = null;
     this.treeFocus?.focus();
@@ -2323,6 +2408,10 @@ export default class RepoPanel extends View {
   submitInlineForm(cx) {
     const ctx = this.inlineForm;
     if (!ctx) return;
+    if (ctx.kind === "goto") {
+      this.submitGoTo(cx);
+      return;
+    }
     const val = ctx.inputState.value().trim();
     if (isInvalidName(val)) {
       ctx.error = "Enter a valid name (no '/' or '\\').";
@@ -2436,8 +2525,8 @@ export default class RepoPanel extends View {
   inlineFormModal(t) {
     const ctx = this.inlineForm;
     if (!ctx) return null;
-    const title = ctx.kind === "rename" ? "Rename" : ctx.kind === "new-file" ? "New File" : "New Folder";
-    const okLabel = ctx.kind === "rename" ? "Rename" : "Create";
+    const title = ctx.kind === "goto" ? "Go to folder" : ctx.kind === "rename" ? "Rename" : ctx.kind === "new-file" ? "New File" : "New Folder";
+    const okLabel = ctx.kind === "goto" ? "Go" : ctx.kind === "rename" ? "Rename" : "Create";
     const close = (_e, cx) => this.closeInlineForm(cx);
     return div()
       .id("bfp-inline-form-backdrop")
@@ -2866,6 +2955,17 @@ export default class RepoPanel extends View {
     });
   }
 
+  openInTerminal(fullPath, isDir) {
+    const id = props()?.overlay;
+    const dir = isDir ? fullPath : (String(fullPath).replace(/[\\/][^\\/]*$/, "") || fullPath);
+    try {
+      run("tab.new", { folder: dir, name: baseName(dir) || dir });
+    } catch (e) {
+      notify({ title: "Open in Terminal failed", body: String(e?.message ?? e), level: "error" });
+    }
+    if (id) closeOverlay(id);
+  }
+
   revealInFinder(fullPath) {
     const id = props()?.overlay;
     const plat = window()?.platform;
@@ -2886,7 +2986,7 @@ export default class RepoPanel extends View {
   }
 
   fileContextMenu(t) {
-    const { fullPath, relPath, base, isDir, fromChanges, focus } = this.ctxMenu ?? {};
+    const { fullPath, relPath, base, isDir, fromChanges, fromHeader, focus } = this.ctxMenu ?? {};
     const isRoot = !relPath;
     const clip = shared(CLIPBOARD_KEY);
     const hasClip = Boolean(clip?.fullPath);
@@ -2923,7 +3023,13 @@ export default class RepoPanel extends View {
           close();
         }
       })
-      .when(Boolean(fromChanges), (el) =>
+      .when(Boolean(fromHeader), (el) =>
+        el
+          .child(item("bfp-ctx-copy-path", "Copy Path", () => this.copyToClipboard(fullPath, "Copied Path")))
+          .child(item("bfp-ctx-copy-rel", "Copy Relative Path", () => this.copyToClipboard(relPath, "Copied Relative Path")))
+          .child(item("bfp-ctx-reveal", revealLabel, () => this.revealInFinder(fullPath))),
+      )
+      .when(!fromHeader && Boolean(fromChanges), (el) =>
         el
           .child(item("bfp-ctx-show-files", "Show in Files", () => this.revealInFiles(relPath, isDir)))
           .child(div().mx(7).my(4).h(1).bg(t.border))
@@ -2931,25 +3037,27 @@ export default class RepoPanel extends View {
           .child(item("bfp-ctx-copy-rel", "Copy Relative Path", () => this.copyToClipboard(relPath, "Copied Relative Path")))
           .child(item("bfp-ctx-reveal", revealLabel, () => this.revealInFinder(fullPath))),
       )
-      .when(!fromChanges && Boolean(isDir), (el) =>
+      .when(!fromHeader && !fromChanges && Boolean(isDir), (el) =>
         el
           .child(item("bfp-ctx-new-file", "New File", () => this.openCreateDialog("new-file", fullPath, relPath, base)))
           .child(item("bfp-ctx-new-folder", "New Folder", () => this.openCreateDialog("new-folder", fullPath, relPath, base))),
       )
-      .when(!fromChanges && Boolean(isDir), (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
-      .when(!fromChanges && !isRoot, (el) => el.child(item("bfp-ctx-copy", "Copy", () => this.copyItem(fullPath, relPath, isDir))))
-      .when(!fromChanges && hasClip, (el) => el.child(item("bfp-ctx-paste", "Paste", (_e, cx) => this.pasteItem(fullPath, relPath, isDir, cx))))
-      .when(!fromChanges && isRoot, (el) =>
+      .when(!fromHeader && !fromChanges && Boolean(isDir), (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+      .when(!fromHeader && !fromChanges && !isRoot, (el) => el.child(item("bfp-ctx-copy", "Copy", () => this.copyItem(fullPath, relPath, isDir))))
+      .when(!fromHeader && !fromChanges && hasClip, (el) => el.child(item("bfp-ctx-paste", "Paste", (_e, cx) => this.pasteItem(fullPath, relPath, isDir, cx))))
+      .when(!fromHeader && !fromChanges && isRoot, (el) =>
         el
           .child(item("bfp-ctx-copy-path", "Copy Path", () => this.copyToClipboard(fullPath, "Copied Path")))
-          .child(item("bfp-ctx-reveal", revealLabel, () => this.revealInFinder(fullPath))),
+          .child(item("bfp-ctx-reveal", revealLabel, () => this.revealInFinder(fullPath)))
+          .child(item("bfp-ctx-terminal", "Open in Terminal", () => this.openInTerminal(fullPath, true))),
       )
-      .when(!fromChanges && !isRoot, (el) =>
+      .when(!fromHeader && !fromChanges && !isRoot, (el) =>
         el
           .child(div().mx(7).my(4).h(1).bg(t.border))
           .child(item("bfp-ctx-copy-path", "Copy Path", () => this.copyToClipboard(fullPath, "Copied Path")))
           .child(item("bfp-ctx-copy-rel", "Copy Relative Path", () => this.copyToClipboard(relPath, "Copied Relative Path")))
           .child(item("bfp-ctx-reveal", revealLabel, () => this.revealInFinder(fullPath)))
+          .child(item("bfp-ctx-terminal", "Open in Terminal", () => this.openInTerminal(fullPath, isDir)))
           .child(div().mx(7).my(4).h(1).bg(t.border))
           .child(item("bfp-ctx-rename", "Rename", () => this.openRenameDialog(fullPath, relPath, base)))
           .child(item("bfp-ctx-delete", "Delete", () => this.openDeleteDialog(fullPath, relPath, base), true)),
@@ -3428,6 +3536,24 @@ export default class RepoPanel extends View {
             this.openFileContextMenu("", true);
           }),
       )
+      .when(!changes, (el) =>
+        el.child(
+          div()
+            .id("better-files-preview-open-folder")
+            .size(22)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(5)
+            .text_color(t.muted)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("Open Folder…")
+            .on_click((_e, cx) => this.openFolderPicker(cx))
+            .child(icon("folder", 14, t.muted)),
+        ),
+      )
       .child(div().font_semibold().child(changes ? "Changes" : "Files"))
       .when(changes, (el) => el.child(div().text_size(11).text_color(t.muted).child(String(files))))
       .when(changes && !multi, (el) =>
@@ -3510,7 +3636,11 @@ export default class RepoPanel extends View {
               .text_color(t.dim)
               .cursor_pointer()
               .hover((s) => s.text_color(t.foreground))
-              .tooltip("Right-click for New File / New Folder")
+              .tooltip("Click: Go to folder (⌘⇧G / Ctrl+Shift+G) · Right-click: New File / New Folder")
+              .on_click((_e, cx) => {
+                this.openGoToDialog();
+                cx.notify();
+              })
               .on_mouse_down("right", (_e, cx) => {
                 cx.stop_propagation();
                 this.openFileContextMenu("", true);
@@ -3538,6 +3668,25 @@ export default class RepoPanel extends View {
                 cx.notify();
               })
               .child(icon("collapse-all", 14, t.muted)),
+          )
+          .when(Boolean(this.filesRootOverride()), (rEl) =>
+            rEl.child(
+              div()
+                .id("better-files-preview-reset-root")
+                .size(22)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(5)
+                .text_size(14)
+                .text_color(t.muted)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Follow terminal folder again")
+                .on_click((_e, cx) => this.setFilesRoot(null, cx))
+                .child("×"),
+            ),
           ),
       )
       .when(Boolean(this.error), (el) => el.child(div().text_size(11).text_color(t.ansi1).tooltip(String(this.error)).child("!")));
