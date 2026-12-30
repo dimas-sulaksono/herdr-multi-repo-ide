@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { agents, exec, focused, layout, nextCommand, notify, openOverlay, panes, playSound, props, run, setAgentOrder, setShared, shared, spaces, terminals, theme, window, checking } from "herdr";
+import { agents, exec, focused, layout, nextCommand, notify, openOverlay, panes, playSound, props, run, setAgentOrder, setShared, shared, spaces, terminalRows, terminals, theme, window, checking } from "herdr";
 import { GitTracker } from "./git.js";
 import { MachineList } from "./machines.js";
 import { ClaudeSessions } from "./claude.js";
@@ -152,18 +152,66 @@ export default class SpacesAgents extends View {
       }
       return out;
     };
+    const readSelectionText = (terminal, selection) => {
+      if (!terminal || !selection?.start || !selection?.end) return "";
+      const a = selection.start;
+      const b = selection.end;
+      const forward = a.row < b.row || (a.row === b.row && a.col <= b.col);
+      const start = forward ? a : b;
+      const end = forward ? b : a;
+      const chunks = [];
+      let row = start.row;
+      let line = "";
+      while (row <= end.row) {
+        const count = Math.min(128, end.row - row + 1);
+        const res = terminalRows(terminal, row, count);
+        if (!res?.rows?.length) break;
+        for (let i = 0; i < res.rows.length; i += 1) {
+          const curRow = row + i;
+          const r = res.rows[i];
+          let col = 0;
+          let text = "";
+          for (const cell of r.cells ?? []) {
+            const width = cell.wide ? 2 : 1;
+            const cellStart = col;
+            const cellEnd = col + width - 1;
+            col += width;
+            if (curRow === start.row && cellEnd < start.col) continue;
+            if (curRow === end.row && cellStart > end.col) continue;
+            text += cell.text || " ";
+          }
+          line += text;
+          if (!r.wrapped || curRow === end.row) {
+            chunks.push(line.replace(/[ \t]+$/g, ""));
+            line = "";
+          }
+        }
+        row += res.rows.length;
+      }
+      if (line) chunks.push(line.replace(/[ \t]+$/g, ""));
+      return chunks.join("\n");
+    };
     cx.spawn(async () => {
       try {
         const plat = window()?.platform;
-        run("terminal.copy");
-        if (plat === "windows") await exec("powershell", ["-NoProfile", "-Command", "Start-Sleep -Milliseconds 120"]).catch(() => null);
-        else await exec("sh", ["-c", "sleep 0.08"]).catch(() => null);
-        const r = plat === "windows"
-          ? await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Clipboard -Raw"])
-          : plat === "linux"
-            ? await exec("sh", ["-c", "xclip -o -selection clipboard 2>/dev/null || wl-paste"])
-            : await exec("pbpaste", []);
-        const cleaned = String(r.code === 0 ? r.stdout : "")
+        const f = focused();
+        let raw = readSelectionText(f?.terminal, f?.selection);
+        if (!raw) {
+          run("terminal.copy");
+          if (plat === "windows") await exec("powershell", ["-NoProfile", "-Command", "Start-Sleep -Milliseconds 120"]).catch(() => null);
+          else await exec("sh", ["-c", "sleep 0.08"]).catch(() => null);
+          const r = plat === "windows"
+            ? await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Clipboard -Raw"])
+            : plat === "linux"
+              ? await exec("sh", ["-c", "xclip -o -selection clipboard 2>/dev/null || wl-paste"])
+              : await exec("pbpaste", []);
+          if (r.code !== 0) {
+            notify({ title: "Quote Selection failed", body: String(r.stderr || r.stdout || `exit ${r.code}`).trim(), level: "error" });
+            return;
+          }
+          raw = String(r.stdout ?? "");
+        }
+        const cleaned = raw
           .replace(/\r\n?/g, "\n")
           .split("\n")
           .map((line) => {

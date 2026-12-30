@@ -5,7 +5,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec, notify } from "herdr";
+import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec, notify, focused, terminalRows } from "herdr";
 
 function toBase64(str) {
   const bytes = [];
@@ -38,6 +38,46 @@ function toBase64(str) {
   return out;
 }
 
+function readSelectionText(terminal, selection) {
+  if (!terminal || !selection?.start || !selection?.end) return "";
+  const a = selection.start;
+  const b = selection.end;
+  const forward = a.row < b.row || (a.row === b.row && a.col <= b.col);
+  const start = forward ? a : b;
+  const end = forward ? b : a;
+  const chunks = [];
+  let row = start.row;
+  let line = "";
+  while (row <= end.row) {
+    const count = Math.min(128, end.row - row + 1);
+    const res = terminalRows(terminal, row, count);
+    if (!res?.rows?.length) break;
+    for (let i = 0; i < res.rows.length; i += 1) {
+      const curRow = row + i;
+      const r = res.rows[i];
+      let col = 0;
+      let text = "";
+      for (const cell of r.cells ?? []) {
+        const width = cell.wide ? 2 : 1;
+        const cellStart = col;
+        const cellEnd = col + width - 1;
+        col += width;
+        if (curRow === start.row && cellEnd < start.col) continue;
+        if (curRow === end.row && cellStart > end.col) continue;
+        text += cell.text || " ";
+      }
+      line += text;
+      if (!r.wrapped || curRow === end.row) {
+        chunks.push(line.replace(/[ \t]+$/g, ""));
+        line = "";
+      }
+    }
+    row += res.rows.length;
+  }
+  if (line) chunks.push(line.replace(/[ \t]+$/g, ""));
+  return chunks.join("\n");
+}
+
 async function readClipboard() {
   const plat = window()?.platform;
   const r = plat === "windows"
@@ -45,7 +85,10 @@ async function readClipboard() {
     : plat === "linux"
       ? await exec("sh", ["-c", "xclip -o -selection clipboard 2>/dev/null || wl-paste"])
       : await exec("pbpaste", []);
-  return r.code === 0 ? r.stdout : "";
+  if (r.code !== 0) {
+    return { text: "", error: String(r.stderr || r.stdout || `exit ${r.code}`).trim() };
+  }
+  return { text: r.stdout ?? "", error: null };
 }
 
 async function writeClipboard(text) {
@@ -264,10 +307,19 @@ export default class Menu extends View {
     cx.spawn(async () => {
       try {
         if (targetPane && panes().some((p) => p.pane === targetPane)) run("pane.focus", { pane: targetPane });
-        run("terminal.copy");
-        if (window()?.platform === "windows") await exec("powershell", ["-NoProfile", "-Command", "Start-Sleep -Milliseconds 120"]).catch(() => null);
-        else await exec("sh", ["-c", "sleep 0.08"]).catch(() => null);
-        const raw = await readClipboard();
+        const f = focused();
+        let raw = readSelectionText(f?.terminal, f?.selection);
+        if (!raw) {
+          run("terminal.copy");
+          if (window()?.platform === "windows") await exec("powershell", ["-NoProfile", "-Command", "Start-Sleep -Milliseconds 120"]).catch(() => null);
+          else await exec("sh", ["-c", "sleep 0.08"]).catch(() => null);
+          const clip = await readClipboard();
+          if (clip.error) {
+            notify({ title: "Quote Selection failed", body: clip.error, level: "error" });
+            return;
+          }
+          raw = clip.text;
+        }
         const quoted = formatBlockquote(raw);
         if (!quoted) {
           notify({ title: "Quote Selection", body: "No text selected or clipboard is empty.", level: "warning", timeout: 1800 });
