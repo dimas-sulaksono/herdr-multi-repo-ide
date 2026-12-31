@@ -1,6 +1,6 @@
 import { View, div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, checking, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings } from "herdr";
+import { spaces, panes, checking, run, nextCommand, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 
 
@@ -63,6 +63,41 @@ export default class Tabs extends View {
     this.shown = [];
     this.widths = new Map();
     this.edges = { left: [], right: [] };
+    this.listen(cx);
+  }
+
+  listen(cx) {
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "cycle-sidebar" || command === "ide-tabs.cycle-sidebar") this.cycleSidebar();
+        cx.notify();
+      }
+    });
+  }
+
+  findSidebar(node = layout()) {
+    if (node?.id === "sidebar") return node;
+    for (const c of node?.children ?? []) {
+      const f = this.findSidebar(c);
+      if (f) return f;
+    }
+    return null;
+  }
+
+  cycleSidebar() {
+    const sb = this.findSidebar();
+    if (!sb) return;
+    if (sb.hidden) {
+      const w = Number(shared("sidebar.width"));
+      run("layout.resize", { id: "sidebar", px: w >= 160 ? w : 308 });
+      run("layout.show", { id: "sidebar" });
+    } else if ((sb.size?.px ?? 308) >= 160) {
+      setShared("sidebar.width", sb.size?.px ?? 308);
+      run("layout.resize", { id: "sidebar", px: 52 });
+    } else {
+      run("layout.hide", { id: "sidebar" });
+    }
   }
 
   // The scroll position only settles after layout: look once things have moved.
@@ -344,6 +379,18 @@ export default class Tabs extends View {
     };
     const windowIcon = name => svg(`mods/tabs/win-${name}.svg`).size(windows && !compact ? 16 : 14);
     const captionSize = compact ? 20 : windows ? 28 : 22;
+    const windowControls = (side) => h_flex()
+      .when(side === "left", el => el.mr(compact ? 6 : 12))
+      .when(side === "right", el => el.ml(compact ? 0 : 16))
+      .gap(compact ? 4 : 8).flex_none()
+      .when(windows, el => el
+        .child(button("close-window", windowIcon("close"), "Close window", () => run("window.close"), false, captionSize))
+        .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), false, captionSize))
+        .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), false, captionSize)))
+      .when(!windows, el => el
+        .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), true, captionSize))
+        .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), true, captionSize))
+        .child(button("close-window", windowIcon("close"), "Close window", () => run("window.close"), true, captionSize)));
     return h_flex().id("sheet-tab-row").relative().size_full().min_w(0).pl(left).pr(right)
       .on_size_change(({ width }, cx) => {
         if (width === this.rowWidth) return;
@@ -354,6 +401,7 @@ export default class Tabs extends View {
       .on_mouse_up("left", () => { this.pressed = null; })
       .on_scroll_wheel((e, cx) => { this.wheel(e); this.measure(cx); })
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center().mr(8)
+        .when(Boolean(w?.buttons && windows), el => el.child(windowControls("left")))
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg"))))
       .child(div().flex_1())
@@ -370,9 +418,6 @@ export default class Tabs extends View {
             run("layout.show", { id: "sidebar" });
           })
           .child(svg("mods/workspace-chrome/panel-right.svg").size(15))))
-        .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
-          .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), !windows, captionSize))
-          .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), !windows, captionSize))
-          .child(button("close-window", windowIcon("close"), "Close window", () => run("window.close"), !windows, captionSize)))));
+        .when(Boolean(w?.buttons && !windows), el => el.child(windowControls("right"))));
   }
 }
